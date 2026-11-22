@@ -13,16 +13,12 @@ import { INITIAL_PRODUCTS } from '../data/initialProducts';
 const LOCAL_ANALYTICS_EVENTS_KEY = 'nexora_analytics_events';
 const LOCAL_CLICK_COUNTS_KEY = 'nexora_affiliate_clicks';
 const CLEARED_AT_KEY = 'nexora_analytics_cleared_at';
-const ADMIN_SESSION_KEY = 'nexora_admin_user';
 const ADMIN_DEVICE_KEY = 'nexora_admin_device';
 
 // Check if currently acting as admin to exclude from analytics
 export function isAdminActive(): boolean {
   try {
-    return Boolean(
-      localStorage.getItem(ADMIN_SESSION_KEY) ||
-      localStorage.getItem(ADMIN_DEVICE_KEY)
-    );
+    return Boolean(localStorage.getItem(ADMIN_DEVICE_KEY));
   } catch (err) {
     return false;
   }

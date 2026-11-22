@@ -112,19 +112,19 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({
               </div>
             )}
 
-            {/* Username Field */}
+            {/* Admin Email Field */}
             <div className="space-y-1.5">
               <label className="block text-[11px] font-semibold text-amber-200/80 uppercase tracking-widest flex items-center gap-1.5">
                 <User className="w-3.5 h-3.5 text-amber-400" />
-                <span>Admin Username</span>
+                <span>Admin Email</span>
               </label>
               <div className="relative">
                 <input
-                  type="text"
+                  type="email"
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
                   required
-                  autoComplete="username"
+                  autoComplete="email"
                   className="w-full px-4 py-3 bg-white/5 border border-white/10 hover:border-amber-400/40 focus:border-amber-400 focus:bg-white/10 rounded-xl text-sm text-white focus:outline-none transition-all duration-200 shadow-inner"
                 />
               </div>
