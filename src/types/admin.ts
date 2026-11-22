@@ -1,7 +1,7 @@
 export interface AdminUser {
   id: string;
   email: string;
-  role: 'admin' | 'superadmin';
+  role: 'admin';
   created_at?: string;
 }
 

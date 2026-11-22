@@ -36,7 +36,7 @@ export function useAdminAuth() {
         return {
           id: userId,
           email: email || '',
-          role: (adminRecord.role as 'admin' | 'superadmin') || 'admin',
+          role: 'admin',
           created_at: adminRecord.created_at,
         };
       } catch (err) {

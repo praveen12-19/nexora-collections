@@ -221,11 +221,14 @@ export const analyticsService = {
       );
       saveStoredEvents(filtered);
 
-      // 2. Purge from Supabase if configured
+      // 2. Purge from Supabase if authenticated admin session is active
       if (isSupabaseConfigured()) {
         try {
-          await supabase.from('analytics_events').delete().eq('session_id', sessionId);
-          await supabase.from('analytics_events').delete().eq('visitor_id', visitorId);
+          const { data: { session } } = await supabase.auth.getSession();
+          if (session?.user) {
+            await supabase.from('analytics_events').delete().eq('session_id', sessionId);
+            await supabase.from('analytics_events').delete().eq('visitor_id', visitorId);
+          }
         } catch (dbErr) {
           console.warn('Could not purge admin session from Supabase:', dbErr);
         }
@@ -260,85 +263,88 @@ export const analyticsService = {
     }
     const filterStartDate = new Date(filterTime).toISOString();
 
-    // 1. Try Supabase aggregation RPC or direct query
+    // 1. Try Supabase aggregation RPC or direct query if authenticated as admin
     if (isSupabaseConfigured()) {
       try {
-        const { data: rpcData, error: rpcError } = await supabase.rpc('get_analytics_summary', {
-          p_start_time: filterStartDate,
-          p_end_time: new Date().toISOString(),
-        });
-
-        if (!rpcError && rpcData && rpcData.length > 0) {
-          const row = rpcData[0];
-          const totalVisits = Number(row.total_visits || 0);
-          const uniqueVisitors = Number(row.unique_visitors || 0);
-          const totalProductViews = Number(row.total_product_views || 0);
-          const totalProductClicks = Number(row.total_product_clicks || 0);
-          const totalAffiliateClicks = Number(row.total_affiliate_clicks || 0);
-          const clickThroughRate = totalProductViews > 0
-            ? Math.round((totalAffiliateClicks / totalProductViews) * 1000) / 10
-            : 0;
-
-          return {
-            totalVisits,
-            uniqueVisitors,
-            totalProductViews,
-            totalProductClicks,
-            totalAffiliateClicks,
-            clickThroughRate,
-          };
-        }
-
-        // Direct table query fallback if RPC is not installed in database
-        let query = supabase
-          .from('analytics_events')
-          .select('visitor_id, session_id, event_type, created_at');
-
-        if (isCleared) {
-          query = query.gt('created_at', filterStartDate);
-        } else {
-          query = query.gte('created_at', filterStartDate);
-        }
-
-        const { data: tableData, error: tableError } = await query;
-
-        if (!tableError && Array.isArray(tableData)) {
-          const visitorSet = new Set<string>();
-          const sessionSet = new Set<string>();
-          let pViews = 0;
-          let pClicks = 0;
-          let aClicks = 0;
-
-          for (const row of tableData) {
-            if (row.visitor_id) visitorSet.add(row.visitor_id);
-            if (row.session_id) sessionSet.add(row.session_id);
-            if (row.event_type === 'product_view') pViews++;
-            if (row.event_type === 'product_click') pClicks++;
-            if (row.event_type === 'affiliate_click') aClicks++;
-          }
-
-          // Merge any events saved locally for this timeframe
-          const localEvents = getStoredEvents().filter((e) => {
-            const t = new Date(e.created_at || '').getTime();
-            return isCleared ? t > filterTime : t >= filterTime;
+        const { data: { session } } = await supabase.auth.getSession();
+        if (session?.user) {
+          const { data: rpcData, error: rpcError } = await supabase.rpc('get_analytics_summary', {
+            p_start_time: filterStartDate,
+            p_end_time: new Date().toISOString(),
           });
-          for (const e of localEvents) {
-            if (e.visitor_id) visitorSet.add(e.visitor_id);
-            if (e.session_id) sessionSet.add(e.session_id);
-            if (e.event_type === 'product_view') pViews++;
-            if (e.event_type === 'product_click') pClicks++;
-            if (e.event_type === 'affiliate_click') aClicks++;
+
+          if (!rpcError && rpcData && rpcData.length > 0) {
+            const row = rpcData[0];
+            const totalVisits = Number(row.total_visits || 0);
+            const uniqueVisitors = Number(row.unique_visitors || 0);
+            const totalProductViews = Number(row.total_product_views || 0);
+            const totalProductClicks = Number(row.total_product_clicks || 0);
+            const totalAffiliateClicks = Number(row.total_affiliate_clicks || 0);
+            const clickThroughRate = totalProductViews > 0
+              ? Math.round((totalAffiliateClicks / totalProductViews) * 1000) / 10
+              : 0;
+
+            return {
+              totalVisits,
+              uniqueVisitors,
+              totalProductViews,
+              totalProductClicks,
+              totalAffiliateClicks,
+              clickThroughRate,
+            };
           }
 
-          const ctr = pViews > 0 ? Math.round((aClicks / pViews) * 1000) / 10 : 0;
-          return {
-            totalVisits: sessionSet.size,
-            uniqueVisitors: visitorSet.size,
-            totalProductViews: pViews,
-            totalProductClicks: pClicks,
-            totalAffiliateClicks: aClicks,
-            clickThroughRate: ctr,
-          };
+          // Direct table query fallback if RPC is not installed in database
+          let query = supabase
+            .from('analytics_events')
+            .select('visitor_id, session_id, event_type, created_at');
+
+          if (isCleared) {
+            query = query.gt('created_at', filterStartDate);
+          } else {
+            query = query.gte('created_at', filterStartDate);
+          }
+
+          const { data: tableData, error: tableError } = await query;
+
+          if (!tableError && Array.isArray(tableData)) {
+            const visitorSet = new Set<string>();
+            const sessionSet = new Set<string>();
+            let pViews = 0;
+            let pClicks = 0;
+            let aClicks = 0;
+
+            for (const row of tableData) {
+              if (row.visitor_id) visitorSet.add(row.visitor_id);
+              if (row.session_id) sessionSet.add(row.session_id);
+              if (row.event_type === 'product_view') pViews++;
+              if (row.event_type === 'product_click') pClicks++;
+              if (row.event_type === 'affiliate_click') aClicks++;
+            }
+
+            // Merge any events saved locally for this timeframe
+            const localEvents = getStoredEvents().filter((e) => {
+              const t = new Date(e.created_at || '').getTime();
+              return isCleared ? t > filterTime : t >= filterTime;
+            });
+            for (const e of localEvents) {
+              if (e.visitor_id) visitorSet.add(e.visitor_id);
+              if (e.session_id) sessionSet.add(e.session_id);
+              if (e.event_type === 'product_view') pViews++;
+              if (e.event_type === 'product_click') pClicks++;
+              if (e.event_type === 'affiliate_click') aClicks++;
+            }
+
+            const ctr = pViews > 0 ? Math.round((aClicks / pViews) * 1000) / 10 : 0;
+            return {
+              totalVisits: sessionSet.size,
+              uniqueVisitors: visitorSet.size,
+              totalProductViews: pViews,
+              totalProductClicks: pClicks,
+              totalAffiliateClicks: aClicks,
+              clickThroughRate: ctr,
+            };
+          }
         }
       } catch (err) {
         console.warn('Supabase summary failed, computing from local:', err);
@@ -389,32 +395,35 @@ export const analyticsService = {
 
     if (isSupabaseConfigured()) {
       try {
-        const { data, error } = await supabase.rpc('get_product_performance', {
-          p_start_time: filterStartDate,
-          p_end_time: new Date().toISOString(),
-        });
-
-        if (!error && data) {
-          return data.map((item: any) => {
-            const views = Number(item.total_views || 0);
-            const affClicks = Number(item.affiliate_clicks || 0);
-            const conversionRate = views > 0 ? Math.round((affClicks / views) * 1000) / 10 : 0;
-            const images = Array.isArray(item.images) ? item.images : JSON.parse(item.images || '[]');
-
-            return {
-              productId: item.product_id,
-              productName: item.product_name,
-              category: item.category,
-              gender: item.gender,
-              price: Number(item.price),
-              imageUrl: images[0] || '',
-              totalViews: views,
-              uniqueVisitors: Number(item.unique_visitors || 0),
-              productClicks: Number(item.product_clicks || 0),
-              affiliateClicks: affClicks,
-              conversionRate,
-            };
+        const { data: { session } } = await supabase.auth.getSession();
+        if (session?.user) {
+          const { data, error } = await supabase.rpc('get_product_performance', {
+            p_start_time: filterStartDate,
+            p_end_time: new Date().toISOString(),
           });
+
+          if (!error && data) {
+            return data.map((item: any) => {
+              const views = Number(item.total_views || 0);
+              const affClicks = Number(item.affiliate_clicks || 0);
+              const conversionRate = views > 0 ? Math.round((affClicks / views) * 1000) / 10 : 0;
+              const images = Array.isArray(item.images) ? item.images : JSON.parse(item.images || '[]');
+
+              return {
+                productId: item.product_id,
+                productName: item.product_name,
+                category: item.category,
+                gender: item.gender,
+                price: Number(item.price),
+                imageUrl: images[0] || '',
+                totalViews: views,
+                uniqueVisitors: Number(item.unique_visitors || 0),
+                productClicks: Number(item.product_clicks || 0),
+                affiliateClicks: affClicks,
+                conversionRate,
+              };
+            });
+          }
         }
       } catch (err) {
         console.warn('Supabase product performance RPC failed, computing local:', err);
@@ -512,28 +521,31 @@ export const analyticsService = {
       counts[id] = Math.max(counts[id] || 0, count);
     }
 
-    // 3. If Supabase is configured, fetch cloud click counts and merge
+    // 3. If Supabase is configured and authenticated as admin, fetch cloud click counts and merge
     if (isSupabaseConfigured()) {
       try {
-        const { data, error } = await supabase
-          .from('analytics_events')
-          .select('product_id')
-          .eq('event_type', 'affiliate_click');
+        const { data: { session } } = await supabase.auth.getSession();
+        if (session?.user) {
+          const { data, error } = await supabase
+            .from('analytics_events')
+            .select('product_id')
+            .eq('event_type', 'affiliate_click');
 
-        if (!error && Array.isArray(data)) {
-          const cloudCounts: Record<string, number> = {};
-          for (const row of data) {
-            if (row.product_id) {
-              const pId = String(row.product_id);
-              cloudCounts[pId] = (cloudCounts[pId] || 0) + 1;
+          if (!error && Array.isArray(data)) {
+            const cloudCounts: Record<string, number> = {};
+            for (const row of data) {
+              if (row.product_id) {
+                const pId = String(row.product_id);
+                cloudCounts[pId] = (cloudCounts[pId] || 0) + 1;
+              }
             }
+            // Merge: ensure counts reflect both cloud and local clicks
+            for (const [id, count] of Object.entries(cloudCounts)) {
+              counts[id] = Math.max(counts[id] || 0, count);
+            }
+          } else if (error) {
+            console.warn('Supabase affiliate click counts query warning:', error.message);
           }
-          // Merge: ensure counts reflect both cloud and local clicks
-          for (const [id, count] of Object.entries(cloudCounts)) {
-            counts[id] = Math.max(counts[id] || 0, count);
-          }
-        } else if (error) {
-          console.warn('Supabase affiliate click counts query warning:', error.message);
         }
       } catch (err) {
         console.warn('Supabase affiliate click counts query failed, using local fallback:', err);

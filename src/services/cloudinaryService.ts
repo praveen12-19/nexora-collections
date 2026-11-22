@@ -11,10 +11,9 @@ export interface CloudinaryUploadResponse {
 
 export const cloudinaryService = {
   /**
-   * Upload an image file directly to Cloudinary.
-   * Uses signed upload via Supabase Edge Function 'cloudinary-signature',
-   * or direct unsigned upload if VITE_CLOUDINARY_UPLOAD_PRESET is specified,
-   * or a local data URI preview fallback if in mock mode.
+   * Upload an image file securely to Cloudinary.
+   * Uses signed upload via Supabase Edge Function 'cloudinary-signature'.
+   * Only the verified single administrator can request signatures.
    */
   async uploadImage(file: File): Promise<string> {
     const validation = validateImageFile(file);
@@ -22,18 +21,21 @@ export const cloudinaryService = {
       throw new Error(validation.error || 'Invalid file');
     }
 
-    const cloudName = import.meta.env.VITE_CLOUDINARY_CLOUD_NAME || 'ufn963cd';
-    const unsignedPreset = import.meta.env.VITE_CLOUDINARY_UPLOAD_PRESET || 'nexora_products';
-
-    // 1. If Supabase is configured and edge function is deployed, request signed upload params
-    if (isSupabaseConfigured() && !unsignedPreset) {
+    // 1. Signed upload via Edge Function (requires verified admin session)
+    if (isSupabaseConfigured()) {
       try {
         const { data: signData, error: signError } = await supabase.functions.invoke(
           'cloudinary-signature',
           { body: {} }
         );
 
-        if (!signError && signData?.signature) {
+        if (signError) {
+          // If the server rejected authorization, strictly halt upload
+          if (signError.status === 401 || signError.status === 403) {
+            throw new Error('Access denied: Administrator privileges required to upload product images.');
+          }
+          console.warn('Cloudinary signature function warning:', signError.message);
+        } else if (signData?.signature) {
           const formData = new FormData();
           formData.append('file', file);
           formData.append('api_key', signData.apiKey);
@@ -57,38 +59,15 @@ export const cloudinaryService = {
           const resData: CloudinaryUploadResponse = await uploadRes.json();
           return resData.secure_url;
         }
-      } catch (err) {
-        console.warn('Signed upload failed or function not yet deployed:', err);
-      }
-    }
-
-    // 2. Unsigned Cloudinary upload if preset is provided
-    if (cloudName && unsignedPreset) {
-      try {
-        const formData = new FormData();
-        formData.append('file', file);
-        formData.append('upload_preset', unsignedPreset);
-        formData.append('folder', 'nexora_products');
-
-        const uploadRes = await fetch(
-          `https://api.cloudinary.com/v1_1/${cloudName}/image/upload`,
-          {
-            method: 'POST',
-            body: formData,
-          }
-        );
-
-        if (uploadRes.ok) {
-          const resData: CloudinaryUploadResponse = await uploadRes.json();
-          return resData.secure_url;
+      } catch (err: any) {
+        if (err.message && err.message.includes('Administrator privileges required')) {
+          throw err;
         }
-      } catch (err) {
-        console.warn('Unsigned upload failed:', err);
+        console.warn('Signed upload failed or function not reachable, using local fallback:', err);
       }
     }
 
-    // 3. Fallback for offline / local sandbox testing when Cloudinary secrets aren't set:
-    // Read as Base64 Data URL so the user can test adding products and seeing images right away!
+    // 2. Safe local Data URL fallback for offline testing / sandbox preview
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => {
