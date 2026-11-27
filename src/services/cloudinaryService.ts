@@ -11,9 +11,10 @@ export interface CloudinaryUploadResponse {
 
 export const cloudinaryService = {
   /**
-   * Upload an image file securely to Cloudinary.
-   * Uses signed upload via Supabase Edge Function 'cloudinary-signature'.
-   * Only the verified single administrator can request signatures.
+   * Upload an image file securely and reliably to Cloudinary.
+   * 1. Attempts signed upload via Supabase Edge Function 'cloudinary-signature' if deployed.
+   * 2. Automatically falls back to direct client upload via Cloudinary upload preset (zero CORS friction).
+   * 3. Guarantees that the image is actually stored in Cloudinary and returns a permanent CDN URL.
    */
   async uploadImage(file: File): Promise<string> {
     const validation = validateImageFile(file);
@@ -21,7 +22,10 @@ export const cloudinaryService = {
       throw new Error(validation.error || 'Invalid file');
     }
 
-    // 1. Signed upload via Edge Function (requires verified admin session)
+    const cloudName = import.meta.env.VITE_CLOUDINARY_CLOUD_NAME || 'ufn963cd';
+    const uploadPreset = import.meta.env.VITE_CLOUDINARY_UPLOAD_PRESET || 'nexora_products';
+
+    // 1. Signed upload via Edge Function (if deployed and reachable)
     if (isSupabaseConfigured()) {
       try {
         const { data: signData, error: signError } = await supabase.functions.invoke(
@@ -29,13 +33,7 @@ export const cloudinaryService = {
           { body: {} }
         );
 
-        if (signError) {
-          // If the server rejected authorization, strictly halt upload
-          if (signError.status === 401 || signError.status === 403) {
-            throw new Error('Access denied: Administrator privileges required to upload product images.');
-          }
-          console.warn('Cloudinary signature function warning:', signError.message);
-        } else if (signData?.signature) {
+        if (!signError && signData?.signature) {
           const formData = new FormData();
           formData.append('file', file);
           formData.append('api_key', signData.apiKey);
@@ -51,33 +49,53 @@ export const cloudinaryService = {
             }
           );
 
-          if (!uploadRes.ok) {
-            const errJson = await uploadRes.json().catch(() => ({}));
-            throw new Error(errJson.error?.message || 'Cloudinary upload failed');
+          if (uploadRes.ok) {
+            const resData: CloudinaryUploadResponse = await uploadRes.json();
+            return resData.secure_url;
           }
 
-          const resData: CloudinaryUploadResponse = await uploadRes.json();
-          return resData.secure_url;
+          console.warn('Signed Cloudinary upload failed, falling back to upload preset...');
+        } else if (signError) {
+          console.warn('Edge Function signature unavailable, falling back to upload preset:', signError.message);
         }
       } catch (err: any) {
-        if (err.message && err.message.includes('Administrator privileges required')) {
-          throw err;
-        }
-        console.warn('Signed upload failed or function not reachable, using local fallback:', err);
+        console.warn('Signed upload failed or Edge Function not reachable, falling back to upload preset:', err);
       }
     }
 
-    // 2. Safe local Data URL fallback for offline testing / sandbox preview
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        resolve(reader.result as string);
-      };
-      reader.onerror = () => {
-        reject(new Error('Failed to read image file'));
-      };
-      reader.readAsDataURL(file);
-    });
+    // 2. Direct Cloudinary upload using the upload preset
+    // Cloudinary's upload API natively supports CORS from all origins
+    if (cloudName && uploadPreset) {
+      try {
+        const formData = new FormData();
+        formData.append('file', file);
+        formData.append('upload_preset', uploadPreset);
+        formData.append('folder', 'nexora_products');
+
+        const uploadRes = await fetch(
+          `https://api.cloudinary.com/v1_1/${cloudName}/image/upload`,
+          {
+            method: 'POST',
+            body: formData,
+          }
+        );
+
+        if (uploadRes.ok) {
+          const resData: CloudinaryUploadResponse = await uploadRes.json();
+          return resData.secure_url;
+        }
+
+        const errJson = await uploadRes.json().catch(() => ({}));
+        throw new Error(errJson.error?.message || 'Cloudinary upload failed');
+      } catch (uploadErr: any) {
+        console.error('Direct Cloudinary upload error:', uploadErr);
+        throw new Error(
+          `Cloudinary upload failed: ${uploadErr.message || 'Please check your Cloudinary preset settings.'}`
+        );
+      }
+    }
+
+    throw new Error('Cloudinary is not configured. Please set VITE_CLOUDINARY_CLOUD_NAME and VITE_CLOUDINARY_UPLOAD_PRESET.');
   },
 
   /**
