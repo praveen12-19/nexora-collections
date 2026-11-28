@@ -1,6 +1,10 @@
 -- ==============================================================================
--- NEXORA COLLECTION: Supabase Cron Setup for Daily Telegram Analytics Report
--- Runs every day at 12:05 AM IST (18:35 UTC) using pg_cron + pg_net + Vault
+-- NEXORA COLLECTION: Supabase Cron Setup for 6-Hour Telegram Analytics Reports
+-- Runs every 6 hours in IST (Asia/Kolkata):
+--   - 6:00 AM IST  (00:30 UTC) -> covers 12:00 AM – 6:00 AM IST
+--   - 12:00 PM IST (06:30 UTC) -> covers 6:00 AM – 12:00 PM IST
+--   - 6:00 PM IST  (12:30 UTC) -> covers 12:00 PM – 6:00 PM IST
+--   - 12:00 AM IST (18:30 UTC) -> covers 6:00 PM – 12:00 AM IST
 --
 -- BEFORE RUNNING THIS SCRIPT IN SUPABASE SQL EDITOR:
 -- 1. Replace <YOUR_DAILY_REPORT_CRON_SECRET> with the SAME secret you set via:
@@ -28,16 +32,17 @@ SELECT vault.create_secret(
   'nexora_daily_report_cron_secret'
 );
 
--- 3. Remove any existing job with the same name so this script is idempotent
+-- 3. Remove any existing job with the same name so the daily schedule is replaced cleanly
 SELECT cron.unschedule('nexora-daily-analytics-report')
 WHERE EXISTS (
   SELECT 1 FROM cron.job WHERE jobname = 'nexora-daily-analytics-report'
 );
 
--- 4. Schedule Daily Report at 12:05 AM IST (18:35 UTC)
+-- 4. Schedule 6-Hour Reports at 6:00 AM, 12:00 PM, 6:00 PM, 12:00 AM IST
+--    Cron runs in UTC: 00:30, 06:30, 12:30, 18:30 UTC
 SELECT cron.schedule(
   'nexora-daily-analytics-report',
-  '35 18 * * *',
+  '30 0,6,12,18 * * *',
   $$
   SELECT
     net.http_post(

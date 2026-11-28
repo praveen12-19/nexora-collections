@@ -8,24 +8,22 @@ const corsHeaders = {
 };
 
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
-const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
+const JITTER_TOLERANCE_MS = 2 * 60 * 1000;
+
+interface IstInterval {
+  reportDate: string;
+  intervalKey: string;
+  intervalLabel: string;
+  startUtcIso: string;
+  endUtcIso: string;
+}
 
 function jsonResponse(payload: Record<string, unknown>, status = 200): Response {
   return new Response(JSON.stringify(payload), {
     status,
     headers: { ...corsHeaders, "Content-Type": "application/json" },
   });
-}
-
-function getYesterdayIstDateString(nowUtcMs = Date.now()): string {
-  const istNow = new Date(nowUtcMs + IST_OFFSET_MS);
-  istNow.setUTCDate(istNow.getUTCDate() - 1);
-  return istNow.toISOString().slice(0, 10);
-}
-
-function getTodayIstDateString(nowUtcMs = Date.now()): string {
-  const istNow = new Date(nowUtcMs + IST_OFFSET_MS);
-  return istNow.toISOString().slice(0, 10);
 }
 
 function formatReportDateDisplay(yyyyMmDd: string): string {
@@ -37,6 +35,72 @@ function formatReportDateDisplay(yyyyMmDd: string): string {
     year: "numeric",
     timeZone: "UTC",
   }).format(utcMidday);
+}
+
+/**
+ * Resolves the completed 6-hour IST interval immediately preceding nowUtcMs:
+ *   - 06:00 AM IST -> 12:00 AM – 6:00 AM IST (same date)
+ *   - 12:00 PM IST -> 6:00 AM – 12:00 PM IST (same date)
+ *   - 06:00 PM IST -> 12:00 PM – 6:00 PM IST (same date)
+ *   - 12:00 AM IST -> 6:00 PM – 12:00 AM IST (previous date)
+ */
+function getPreviousSixHourIstInterval(nowUtcMs = Date.now()): IstInterval {
+  const shiftedIst = new Date(nowUtcMs + IST_OFFSET_MS + JITTER_TOLERANCE_MS);
+  const year = shiftedIst.getUTCFullYear();
+  const month = shiftedIst.getUTCMonth();
+  const day = shiftedIst.getUTCDate();
+  const slotEndHour = Math.floor(shiftedIst.getUTCHours() / 6) * 6;
+
+  const endUtcMs = Date.UTC(year, month, day, slotEndHour, 0, 0) - IST_OFFSET_MS;
+  const startUtcMs = endUtcMs - SIX_HOURS_MS;
+  const startIst = new Date(startUtcMs + IST_OFFSET_MS);
+
+  const reportDate = startIst.toISOString().slice(0, 10);
+  const startHour = startIst.getUTCHours();
+
+  let slotSuffix = "00-06";
+  let intervalLabel = "12:00 AM – 6:00 AM IST";
+
+  if (startHour === 6) {
+    slotSuffix = "06-12";
+    intervalLabel = "6:00 AM – 12:00 PM IST";
+  } else if (startHour === 12) {
+    slotSuffix = "12-18";
+    intervalLabel = "12:00 PM – 6:00 PM IST";
+  } else if (startHour === 18) {
+    slotSuffix = "18-24";
+    intervalLabel = "6:00 PM – 12:00 AM IST";
+  }
+
+  return {
+    reportDate,
+    intervalKey: `${reportDate}|${slotSuffix}`,
+    intervalLabel,
+    startUtcIso: new Date(startUtcMs).toISOString(),
+    endUtcIso: new Date(endUtcMs).toISOString(),
+  };
+}
+
+/**
+ * Resolves the current IST calendar day bounds [00:00:00 IST, 24:00:00 IST) for manual live sends.
+ */
+function getTodayLiveIstInterval(nowUtcMs = Date.now()): IstInterval {
+  const istNow = new Date(nowUtcMs + IST_OFFSET_MS);
+  const year = istNow.getUTCFullYear();
+  const month = istNow.getUTCMonth();
+  const day = istNow.getUTCDate();
+
+  const startUtcMs = Date.UTC(year, month, day, 0, 0, 0) - IST_OFFSET_MS;
+  const endUtcMs = startUtcMs + 24 * 60 * 60 * 1000;
+  const reportDate = istNow.toISOString().slice(0, 10);
+
+  return {
+    reportDate,
+    intervalKey: `${reportDate}|live`,
+    intervalLabel: "Today (Live)",
+    startUtcIso: new Date(startUtcMs).toISOString(),
+    endUtcIso: new Date(endUtcMs).toISOString(),
+  };
 }
 
 function constantTimeEqual(a: string, b: string): boolean {
@@ -122,16 +186,12 @@ serve(async (req: Request) => {
       return jsonResponse({ error: "Unauthorized" }, 401);
     }
 
-    // 2. Parse optional request body (defaults to previous IST day for cron, or live today when requested by admin)
-    let requestedDate: string | undefined;
-    let mode: "daily" | "live" = "daily";
+    // 2. Determine reporting mode ('interval' for 6-hour scheduled reports, 'live' for manual admin test button)
+    let mode: "interval" | "live" = "interval";
     try {
       const rawText = await req.text();
       if (rawText.trim()) {
         const body = JSON.parse(rawText);
-        if (typeof body?.reportDate === "string" && body.reportDate.trim()) {
-          requestedDate = body.reportDate.trim();
-        }
         if (body?.mode === "live" && triggerSource === "admin") {
           mode = "live";
         }
@@ -140,12 +200,8 @@ serve(async (req: Request) => {
       return jsonResponse({ error: "Invalid JSON request body." }, 400);
     }
 
-    if (requestedDate && !DATE_REGEX.test(requestedDate)) {
-      return jsonResponse({ error: "Invalid reportDate format. Expected YYYY-MM-DD." }, 400);
-    }
-
-    const reportDate =
-      requestedDate || (mode === "live" ? getTodayIstDateString() : getYesterdayIstDateString());
+    const interval =
+      mode === "live" ? getTodayLiveIstInterval() : getPreviousSixHourIstInterval();
 
     // 3. Verify Telegram secrets are configured before claiming
     const telegramBotToken = Deno.env.get("TELEGRAM_BOT_TOKEN") ?? "";
@@ -161,16 +217,21 @@ serve(async (req: Request) => {
       );
     }
 
-    // 4. For automated/scheduled daily reports, atomically claim this report_date to prevent duplicates.
-    //    For manual admin live sends (mode === "live"), send immediately without locking today's end-of-day cron report.
-    if (mode === "daily") {
-      const { data: claimRows, error: claimError } = await serviceClient.rpc("claim_daily_report", {
-        p_report_date: reportDate,
-      });
+    // 4. For scheduled 6-hour interval reports, atomically claim interval_key to prevent duplicates
+    if (mode === "interval") {
+      const { data: claimRows, error: claimError } = await serviceClient.rpc(
+        "claim_analytics_report_interval",
+        {
+          p_report_date: interval.reportDate,
+          p_interval_key: interval.intervalKey,
+          p_interval_start: interval.startUtcIso,
+          p_interval_end: interval.endUtcIso,
+        }
+      );
 
       if (claimError) {
-        console.error("Failed to claim daily report:", claimError.message);
-        return jsonResponse({ error: "Failed to acquire daily report lock." }, 500);
+        console.error("Failed to claim interval report:", claimError.message);
+        return jsonResponse({ error: "Failed to acquire interval report lock." }, 500);
       }
 
       const claim = Array.isArray(claimRows) ? claimRows[0] : claimRows;
@@ -179,25 +240,30 @@ serve(async (req: Request) => {
           success: true,
           alreadySent: claim?.current_status === "sent",
           inProgress: claim?.current_status === "pending",
-          reportDate,
+          reportDate: interval.reportDate,
+          intervalKey: interval.intervalKey,
+          intervalLabel: interval.intervalLabel,
           sentAt: claim?.sent_at ?? null,
           message:
             claim?.current_status === "sent"
-              ? `Daily report for ${formatReportDateDisplay(reportDate)} was already sent to Telegram.`
-              : `Daily report for ${formatReportDateDisplay(reportDate)} is currently being processed.`,
+              ? `Report for ${formatReportDateDisplay(interval.reportDate)} (${interval.intervalLabel}) was already sent to Telegram.`
+              : `Report for ${formatReportDateDisplay(interval.reportDate)} (${interval.intervalLabel}) is currently being processed.`,
         });
       }
     }
 
-    // 5. Aggregate analytics for the IST calendar date [00:00:00, 24:00:00)
+    // 5. Aggregate analytics strictly for the [startUtcIso, endUtcIso) interval
     const { data: statsRows, error: statsError } = await serviceClient.rpc(
-      "get_daily_analytics_for_ist_date",
-      { p_report_date: reportDate }
+      "get_analytics_for_ist_interval",
+      {
+        p_start_utc: interval.startUtcIso,
+        p_end_utc: interval.endUtcIso,
+      }
     );
 
     if (statsError) {
       const errMsg = `Analytics query failed: ${statsError.message}`;
-      if (mode === "daily") {
+      if (mode === "interval") {
         await serviceClient
           .from("daily_analytics_reports")
           .update({
@@ -205,10 +271,10 @@ serve(async (req: Request) => {
             error_message: errMsg,
             updated_at: new Date().toISOString(),
           })
-          .eq("report_date", reportDate);
+          .eq("interval_key", interval.intervalKey);
       }
 
-      return jsonResponse({ error: errMsg, reportDate }, 500);
+      return jsonResponse({ error: errMsg, intervalKey: interval.intervalKey }, 500);
     }
 
     const stats = Array.isArray(statsRows) ? statsRows[0] : statsRows;
@@ -217,12 +283,17 @@ serve(async (req: Request) => {
     const productViews = Number(stats?.product_views ?? 0);
     const affiliateClicks = Number(stats?.affiliate_clicks ?? 0);
 
-    // 6. Format and send Telegram message
-    const displayDate = formatReportDateDisplay(reportDate);
-    const dateLabel = mode === "live" ? `${displayDate} (Live)` : displayDate;
+    // 6. Format and send Telegram message preserving existing styling
+    const displayDate = formatReportDateDisplay(interval.reportDate);
+    const reportTitle =
+      mode === "live"
+        ? "📊 Nexora Collection – Live Report"
+        : "📊 Nexora Collection – 6-Hour Report";
+
     const telegramText = [
-      "📊 Nexora Collection – Daily Report",
-      `📅 Report Date: ${dateLabel}`,
+      reportTitle,
+      `📅 Report Date: ${displayDate}`,
+      `🕒 Interval: ${interval.intervalLabel}`,
       "",
       `👥 Total Visits: ${totalVisits}`,
       `🧑 Unique Visitors: ${uniqueVisitors}`,
@@ -249,7 +320,7 @@ serve(async (req: Request) => {
         tgJson?.description || `Telegram API returned HTTP ${tgResponse.status}`;
       console.error("Telegram API sendMessage failed:", tgError);
 
-      if (mode === "daily") {
+      if (mode === "interval") {
         await serviceClient
           .from("daily_analytics_reports")
           .update({
@@ -261,23 +332,23 @@ serve(async (req: Request) => {
             error_message: tgError,
             updated_at: new Date().toISOString(),
           })
-          .eq("report_date", reportDate);
+          .eq("interval_key", interval.intervalKey);
       }
 
       return jsonResponse(
         {
           error: `Failed to send Telegram report: ${tgError}`,
-          reportDate,
+          intervalKey: interval.intervalKey,
         },
         502
       );
     }
 
-    // 7. Record successful delivery for scheduled daily reports
+    // 7. Record successful delivery for scheduled interval reports
     const sentAt = new Date().toISOString();
     const telegramMessageId = tgJson?.result?.message_id ?? null;
 
-    if (mode === "daily") {
+    if (mode === "interval") {
       await serviceClient
         .from("daily_analytics_reports")
         .update({
@@ -291,7 +362,7 @@ serve(async (req: Request) => {
           sent_at: sentAt,
           updated_at: sentAt,
         })
-        .eq("report_date", reportDate);
+        .eq("interval_key", interval.intervalKey);
     }
 
     return jsonResponse({
@@ -299,8 +370,10 @@ serve(async (req: Request) => {
       alreadySent: false,
       triggerSource,
       mode,
-      reportDate,
+      reportDate: interval.reportDate,
       displayDate,
+      intervalKey: interval.intervalKey,
+      intervalLabel: interval.intervalLabel,
       sentAt,
       metrics: {
         totalVisits,
@@ -311,12 +384,12 @@ serve(async (req: Request) => {
       message:
         mode === "live"
           ? `Live report for ${displayDate} sent to Telegram successfully.`
-          : `Daily report for ${displayDate} sent to Telegram successfully.`,
+          : `6-hour report for ${displayDate} (${interval.intervalLabel}) sent to Telegram successfully.`,
     });
   } catch (err: any) {
     console.error("send-daily-analytics-report error:", err?.message || err);
     return jsonResponse(
-      { error: err?.message || "Unexpected error while sending daily report." },
+      { error: err?.message || "Unexpected error while sending report." },
       500
     );
   }
