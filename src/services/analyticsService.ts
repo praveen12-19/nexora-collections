@@ -4,7 +4,9 @@ import {
   AnalyticsEventType,
   AnalyticsSummary,
   ProductPerformance,
-  AnalyticsDateFilter
+  AnalyticsDateFilter,
+  DailyReportRecord,
+  DailyReportSendResult
 } from '../types/analytics';
 import { getVisitorId } from '../utils/visitorId';
 import { getOrCreateSession, updateSessionActivity } from '../utils/sessionTracking';
@@ -32,6 +34,17 @@ let performanceRpcSupported: boolean | null = null;
 
 function isCacheFresh(timestamp: number): boolean {
   return Date.now() - timestamp < ANALYTICS_CACHE_TTL_MS;
+}
+
+function getLocalDateString(date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function getSummaryCacheKey(filter: AnalyticsDateFilter): string {
+  return filter === 'today' ? `today:${getLocalDateString()}` : filter;
 }
 
 function invalidateAnalyticsCache(): void {
@@ -220,7 +233,7 @@ export const analyticsService = {
     try {
       localStorage.setItem(CLEARED_AT_KEY, new Date().toISOString());
       invalidateAnalyticsCache();
-      summaryCache.set('today', {
+      summaryCache.set(getSummaryCacheKey('today'), {
         data: {
           totalVisits: 0,
           uniqueVisitors: 0,
@@ -289,7 +302,7 @@ export const analyticsService = {
    * Synchronously read cached analytics summary if fresh.
    */
   getCachedSummary(filter: AnalyticsDateFilter = 'all'): AnalyticsSummary | null {
-    const entry = summaryCache.get(filter);
+    const entry = summaryCache.get(getSummaryCacheKey(filter));
     if (entry && isCacheFresh(entry.timestamp)) {
       return entry.data;
     }
@@ -335,13 +348,14 @@ export const analyticsService = {
    * and respects manual clear timestamps.
    */
   async getSummary(filter: AnalyticsDateFilter = 'all', forceRefresh = false): Promise<AnalyticsSummary> {
+    const cacheKey = getSummaryCacheKey(filter);
     if (!forceRefresh) {
       const cached = this.getCachedSummary(filter);
       if (cached !== null) {
         return cached;
       }
 
-      const existingRequest = inFlightSummary.get(filter);
+      const existingRequest = inFlightSummary.get(cacheKey);
       if (existingRequest) {
         return existingRequest;
       }
@@ -393,7 +407,7 @@ export const analyticsService = {
                   totalAffiliateClicks,
                   clickThroughRate,
                 };
-                summaryCache.set(filter, { data: result, timestamp: Date.now() });
+                summaryCache.set(cacheKey, { data: result, timestamp: Date.now() });
                 return result;
               }
 
@@ -452,7 +466,7 @@ export const analyticsService = {
                 totalAffiliateClicks: aClicks,
                 clickThroughRate: ctr,
               };
-              summaryCache.set(filter, { data: result, timestamp: Date.now() });
+              summaryCache.set(cacheKey, { data: result, timestamp: Date.now() });
               return result;
             }
           }
@@ -495,17 +509,17 @@ export const analyticsService = {
         totalAffiliateClicks,
         clickThroughRate,
       };
-      summaryCache.set(filter, { data: result, timestamp: Date.now() });
+      summaryCache.set(cacheKey, { data: result, timestamp: Date.now() });
       return result;
     })();
 
-    inFlightSummary.set(filter, fetchPromise);
+    inFlightSummary.set(cacheKey, fetchPromise);
 
     try {
       return await fetchPromise;
     } finally {
-      if (inFlightSummary.get(filter) === fetchPromise) {
-        inFlightSummary.delete(filter);
+      if (inFlightSummary.get(cacheKey) === fetchPromise) {
+        inFlightSummary.delete(cacheKey);
       }
     }
   },
@@ -735,5 +749,64 @@ export const analyticsService = {
         inFlightClickCounts = null;
       }
     }
+  },
+
+  /**
+   * Fetch the most recent automated/manual daily report delivery status (admin only).
+   */
+  async getLatestDailyReport(): Promise<DailyReportRecord | null> {
+    if (!isSupabaseConfigured()) return null;
+
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session?.user) return null;
+
+      const { data, error } = await supabase
+        .from('daily_analytics_reports')
+        .select('report_date, status, sent_at, error_message, total_visits, unique_visitors, product_views, affiliate_clicks')
+        .order('report_date', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      if (error || !data) return null;
+      return data as DailyReportRecord;
+    } catch {
+      return null;
+    }
+  },
+
+  /**
+   * Manually trigger an immediate Telegram analytics report for today's live IST data (admin only).
+   * Does not lock today's end-of-day automated cron report.
+   */
+  async sendDailyReportNow(): Promise<DailyReportSendResult> {
+    if (!isSupabaseConfigured()) {
+      throw new Error('Supabase is not configured.');
+    }
+
+    const { data: { session } } = await supabase.auth.getSession();
+    if (!session?.access_token) {
+      throw new Error('Administrator authentication required.');
+    }
+
+    const { data, error } = await supabase.functions.invoke('send-daily-analytics-report', {
+      body: { mode: 'live' },
+    });
+
+    if (error) {
+      let detail = error.message || 'Failed to invoke daily report function.';
+      try {
+        const ctx = (error as any).context;
+        if (ctx && typeof ctx.json === 'function') {
+          const parsed = await ctx.json();
+          if (parsed?.error) detail = parsed.error;
+        }
+      } catch {
+        // Ignore parse failures and keep default message
+      }
+      throw new Error(detail);
+    }
+
+    return data as DailyReportSendResult;
   },
 };

@@ -10,6 +10,7 @@ import {
   MousePointerClick,
   Clock,
   RotateCcw,
+  Send,
   X
 } from 'lucide-react';
 import { Product } from '../../types/product';
@@ -40,6 +41,7 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
       analyticsService.getCachedSummary('today') === null
   );
   const [showClearConfirm, setShowClearConfirm] = useState(false);
+  const [isSendingReport, setIsSendingReport] = useState(false);
 
   const loadData = async (silent = false, forceRefresh = false) => {
     if (!silent) {
@@ -82,6 +84,25 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
     onNotify?.("Today's activity counts have been reset to 0.", 'success');
   };
 
+  const handleSendDailyReportNow = async () => {
+    if (isSendingReport) return;
+    setIsSendingReport(true);
+    try {
+      const result = await analyticsService.sendDailyReportNow();
+      onNotify?.(
+        result.message || 'Daily report processed.',
+        'success'
+      );
+    } catch (err: any) {
+      onNotify?.(
+        err?.message || 'Failed to send daily report to Telegram.',
+        'error'
+      );
+    } finally {
+      setIsSendingReport(false);
+    }
+  };
+
   useEffect(() => {
     if (!showClearConfirm) return;
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -95,6 +116,7 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
 
   useEffect(() => {
     let cancelled = false;
+    let midnightTimer: number | undefined;
 
     const cachedProducts = productService.getCachedProducts({}, true);
     const cachedSummary = analyticsService.getCachedSummary('today');
@@ -105,6 +127,27 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
     } else {
       loadData(false, false);
     }
+
+    // Automatically roll over Today's Activity counters at local midnight without deleting history
+    const scheduleMidnightRefresh = () => {
+      const now = new Date();
+      const nextMidnight = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() + 1,
+        0,
+        0,
+        2
+      );
+      const delay = Math.max(1000, nextMidnight.getTime() - now.getTime());
+      midnightTimer = window.setTimeout(() => {
+        if (!cancelled) {
+          loadData(false, true);
+          scheduleMidnightRefresh();
+        }
+      }, delay);
+    };
+    scheduleMidnightRefresh();
 
     const unsubProducts = productService.subscribe(() => {
       if (!cancelled) loadData(true, false);
@@ -118,6 +161,7 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
     window.addEventListener('nexora_affiliate_click_updated', handleSilentRefresh);
     return () => {
       cancelled = true;
+      if (midnightTimer !== undefined) window.clearTimeout(midnightTimer);
       unsubProducts();
       window.removeEventListener('focus', handleSilentRefresh);
       window.removeEventListener('nexora_affiliate_click_updated', handleSilentRefresh);
@@ -158,20 +202,32 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
 
       {/* Today's Live Metrics */}
       <div className="space-y-2.5">
-        <div className="flex items-center justify-between px-1">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-1">
           <div className="flex items-center gap-1.5 text-xs font-bold text-nexora-charcoal">
             <Clock className="w-3.5 h-3.5 text-amber-600" />
-            <span>Today's Activity</span>
+            <span>Today&apos;s Activity</span>
           </div>
-          <button
-            type="button"
-            onClick={handleClearTodayCounts}
-            className="flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-nexora-muted hover:text-red-600 bg-white hover:bg-red-50 border border-nexora-border/80 hover:border-red-200 rounded-lg shadow-2xs transition-all cursor-pointer"
-            title="Clear today's visit, view, and link click counts to 0"
-          >
-            <RotateCcw className="w-3 h-3" />
-            <span>Clear Count</span>
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleSendDailyReportNow}
+              disabled={isSendingReport}
+              className="flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold text-sky-700 hover:text-sky-800 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-lg shadow-2xs transition-all cursor-pointer disabled:opacity-60"
+              title="Send today's live IST analytics report to Telegram now"
+            >
+              <Send className={`w-3 h-3 ${isSendingReport ? 'animate-pulse' : ''}`} />
+              <span>{isSendingReport ? 'Sending...' : 'Send Daily Report Now'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleClearTodayCounts}
+              className="flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-nexora-muted hover:text-red-600 bg-white hover:bg-red-50 border border-nexora-border/80 hover:border-red-200 rounded-lg shadow-2xs transition-all cursor-pointer"
+              title="Clear today's visit, view, and link click counts to 0"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>Clear Count</span>
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5 md:gap-4">

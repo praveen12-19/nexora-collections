@@ -45,3 +45,30 @@ export interface ProductPerformance {
 }
 
 export type AnalyticsDateFilter = 'today' | '7days' | '30days' | 'all';
+
+export interface DailyReportRecord {
+  report_date: string;
+  status: 'pending' | 'sent' | 'failed';
+  sent_at: string | null;
+  error_message: string | null;
+  total_visits: number;
+  unique_visitors: number;
+  product_views: number;
+  affiliate_clicks: number;
+}
+
+export interface DailyReportSendResult {
+  success: boolean;
+  alreadySent?: boolean;
+  inProgress?: boolean;
+  reportDate?: string;
+  displayDate?: string;
+  sentAt?: string | null;
+  message: string;
+  metrics?: {
+    totalVisits: number;
+    uniqueVisitors: number;
+    productViews: number;
+    affiliateClicks: number;
+  };
+}
