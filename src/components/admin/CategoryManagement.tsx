@@ -72,6 +72,8 @@ export const CategoryManagement: React.FC<CategoryManagementProps> = ({
                   <img
                     src={stats.sampleImage || 'https://images.unsplash.com/photo-1490481651871-ab68de25d43d?w=120'}
                     alt={name}
+                    loading="lazy"
+                    decoding="async"
                     className="w-12 h-14 object-cover rounded-lg border border-nexora-border shrink-0"
                   />
                   <div>

@@ -12,9 +12,10 @@ interface ProductCardProps {
   onToggleWishlist?: (product: Product) => void;
 }
 
-export const ProductCard: React.FC<ProductCardProps> = ({ product }) => {
+export const ProductCard: React.FC<ProductCardProps> = React.memo(({ product }) => {
   const [isImageModalOpen, setIsImageModalOpen] = useState(false);
   const [selectedImageIndex, setSelectedImageIndex] = useState(0);
+  const [hasHovered, setHasHovered] = useState(false);
 
   const discount = calculateDiscount(product.price, product.original_price);
   const images = product.images && product.images.length > 0
@@ -66,6 +67,9 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product }) => {
         {/* Product Image (Clicking opens image preview only - no redirection) */}
         <div
           onClick={handleImageClick}
+          onMouseEnter={() => {
+            if (!hasHovered) setHasHovered(true);
+          }}
           className="cursor-pointer block aspect-[3/4] overflow-hidden bg-nexora-beige/30 relative group/img"
           title="Click to view image"
         >
@@ -73,13 +77,15 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product }) => {
             src={getOptimizedImageUrl(primaryImage, { width: 600, quality: 'auto' })}
             alt={product.name}
             loading="lazy"
+            decoding="async"
             className="w-full h-full object-cover object-top transition-transform duration-700 group-hover:scale-105"
           />
-          {hoverImage !== primaryImage && (
+          {hoverImage !== primaryImage && hasHovered && (
             <img
               src={getOptimizedImageUrl(hoverImage, { width: 600, quality: 'auto' })}
               alt={`${product.name} view 2`}
               loading="lazy"
+              decoding="async"
               className="w-full h-full object-cover object-top absolute inset-0 opacity-0 group-hover:opacity-100 transition-opacity duration-500"
             />
           )}
@@ -162,8 +168,13 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product }) => {
             {/* Image Viewer */}
             <div className="relative rounded-2xl overflow-hidden shadow-2xl bg-black/40 border border-white/10 max-h-[78vh] flex items-center justify-center">
               <img
-                src={images[selectedImageIndex] || primaryImage}
+                src={getOptimizedImageUrl(images[selectedImageIndex] || primaryImage, {
+                  width: 1200,
+                  quality: 'auto',
+                  crop: 'fit',
+                })}
                 alt={product.name}
+                decoding="async"
                 className="max-h-[76vh] max-w-full w-auto object-contain select-none rounded-lg"
               />
 
@@ -221,7 +232,13 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product }) => {
                       selectedImageIndex === idx ? 'border-purple-500 scale-105' : 'border-white/20 opacity-60 hover:opacity-100'
                     }`}
                   >
-                    <img src={img} alt="" className="w-full h-full object-cover" />
+                    <img
+                      src={getOptimizedImageUrl(img, { width: 160, quality: 'auto' })}
+                      alt=""
+                      loading="lazy"
+                      decoding="async"
+                      className="w-full h-full object-cover"
+                    />
                   </button>
                 ))}
               </div>
@@ -231,4 +248,6 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product }) => {
       )}
     </>
   );
-};
+});
+
+ProductCard.displayName = 'ProductCard';

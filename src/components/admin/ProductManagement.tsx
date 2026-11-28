@@ -27,9 +27,17 @@ export const ProductManagement: React.FC<ProductManagementProps> = ({
   onNotify,
   openAddModalInitially = false,
 }) => {
-  const [products, setProducts] = useState<Product[]>([]);
-  const [clickCounts, setClickCounts] = useState<Record<string, number>>({});
-  const [isLoading, setIsLoading] = useState(true);
+  const [products, setProducts] = useState<Product[]>(
+    () => productService.getCachedProducts({}, true) ?? []
+  );
+  const [clickCounts, setClickCounts] = useState<Record<string, number>>(
+    () => analyticsService.getCachedAffiliateClickCounts() ?? {}
+  );
+  const [isLoading, setIsLoading] = useState<boolean>(
+    () =>
+      productService.getCachedProducts({}, true) === null ||
+      analyticsService.getCachedAffiliateClickCounts() === null
+  );
   const [search, setSearch] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('All');
   const [selectedGender, setSelectedGender] = useState('All');
@@ -54,20 +62,29 @@ export const ProductManagement: React.FC<ProductManagementProps> = ({
     return index >= 0 ? String(index + 1) : '1';
   };
 
-  const loadProducts = async () => {
-    setIsLoading(true);
+  const loadProducts = async (forceRefresh = false, silent = false) => {
+    if (!silent) {
+      const hasCached =
+        productService.getCachedProducts({}, true) !== null &&
+        analyticsService.getCachedAffiliateClickCounts() !== null;
+      if (!hasCached || forceRefresh) {
+        setIsLoading(true);
+      }
+    }
     try {
-      // Auto-sync any products trapped in this browser's local storage to Supabase Cloud Database
-      const synced = await productService.syncLocalProductsToSupabase();
+      const [data, counts, synced] = await Promise.all([
+        productService.getProducts({}, true, forceRefresh), // isAdmin = true
+        analyticsService.getAffiliateClickCounts(forceRefresh),
+        productService.syncLocalProductsToSupabase(),
+      ]);
+
       if (synced > 0) {
         onNotify(`Successfully synced ${synced} product(s) to Supabase Cloud Database!`, 'success');
+        const refreshed = await productService.getProducts({}, true, true);
+        setProducts(refreshed);
+      } else {
+        setProducts(data);
       }
-
-      const [data, counts] = await Promise.all([
-        productService.getProducts({}, true), // isAdmin = true
-        analyticsService.getAffiliateClickCounts(),
-      ]);
-      setProducts(data);
       setClickCounts(counts);
     } catch (err: any) {
       onNotify('Failed to fetch products: ' + err.message, 'error');
@@ -85,7 +102,7 @@ export const ProductManagement: React.FC<ProductManagementProps> = ({
       } else {
         onNotify('All products are synced and live in the Cloud Database!', 'success');
       }
-      await loadProducts();
+      await loadProducts(true);
     } catch (err: any) {
       onNotify('Sync error: ' + err.message, 'error');
     } finally {
@@ -94,13 +111,24 @@ export const ProductManagement: React.FC<ProductManagementProps> = ({
   };
 
   useEffect(() => {
-    loadProducts();
+    const cachedProducts = productService.getCachedProducts({}, true);
+    const cachedCounts = analyticsService.getCachedAffiliateClickCounts();
+    if (cachedProducts !== null && cachedCounts !== null) {
+      setProducts(cachedProducts);
+      setClickCounts(cachedCounts);
+      setIsLoading(false);
+    } else {
+      loadProducts(false, false);
+    }
 
-    // Auto-refresh click counts when tab regains focus or when affiliate click occurs
+    // Auto-refresh click counts silently when tab regains focus or when affiliate click occurs
     const handleUpdate = () => {
-      analyticsService.getAffiliateClickCounts().then((counts) => {
-        setClickCounts(counts);
-      }).catch(() => {});
+      analyticsService
+        .getAffiliateClickCounts(true)
+        .then((counts) => {
+          setClickCounts(counts);
+        })
+        .catch(() => {});
     };
 
     window.addEventListener('focus', handleUpdate);
@@ -135,7 +163,7 @@ export const ProductManagement: React.FC<ProductManagementProps> = ({
       }
       setIsFormOpen(false);
       setEditingProduct(null);
-      await loadProducts();
+      await loadProducts(false, true);
     } catch (err: any) {
       onNotify('Error saving product: ' + err.message, 'error');
       throw err;
@@ -150,7 +178,7 @@ export const ProductManagement: React.FC<ProductManagementProps> = ({
       await productService.deleteProduct(productToDelete.id);
       onNotify(`"${productToDelete.name}" deleted from catalog.`, 'success');
       setProductToDelete(null);
-      await loadProducts();
+      await loadProducts(false, true);
     } catch (err: any) {
       onNotify('Failed to delete product: ' + err.message, 'error');
     }
@@ -202,7 +230,7 @@ export const ProductManagement: React.FC<ProductManagementProps> = ({
           </button>
           <button
             type="button"
-            onClick={loadProducts}
+            onClick={() => loadProducts(true)}
             disabled={isLoading}
             className="p-2.5 rounded-lg border border-nexora-border text-nexora-charcoal hover:bg-nexora-warmWhite transition-colors shrink-0 cursor-pointer touch-manipulation"
             title="Refresh List"
@@ -314,6 +342,8 @@ export const ProductManagement: React.FC<ProductManagementProps> = ({
                         <img
                           src={p.images[0] || 'https://images.unsplash.com/photo-1490481651871-ab68de25d43d?w=200'}
                           alt={p.name}
+                          loading="lazy"
+                          decoding="async"
                           className="w-12 h-14 object-cover object-top rounded-lg border border-nexora-border shrink-0 shadow-xs"
                         />
                         <div className="max-w-xs sm:max-w-md">
@@ -398,7 +428,27 @@ export const ProductManagement: React.FC<ProductManagementProps> = ({
             </tbody>
           </table>
 
-          {filteredProducts.length === 0 && (
+          {isLoading && products.length === 0 && (
+            <div className="divide-y divide-nexora-border/50 animate-pulse">
+              {Array.from({ length: 5 }).map((_, i) => (
+                <div key={i} className="flex items-center justify-between py-4 px-4 gap-4">
+                  <div className="h-6 w-12 bg-nexora-beige rounded" />
+                  <div className="flex items-center gap-3 flex-1">
+                    <div className="w-12 h-14 bg-nexora-beige rounded-lg shrink-0" />
+                    <div className="space-y-2 flex-1 max-w-xs">
+                      <div className="h-3.5 w-3/4 bg-nexora-beige rounded" />
+                      <div className="h-2.5 w-1/3 bg-nexora-beige rounded" />
+                    </div>
+                  </div>
+                  <div className="h-6 w-20 bg-nexora-beige rounded-full" />
+                  <div className="h-6 w-20 bg-nexora-beige rounded-full" />
+                  <div className="h-7 w-16 bg-nexora-beige rounded-lg" />
+                </div>
+              ))}
+            </div>
+          )}
+
+          {!isLoading && filteredProducts.length === 0 && (
             <div className="text-center py-16 px-4">
               <ShoppingBag className="w-10 h-10 text-nexora-muted/40 mx-auto mb-3" />
               <p className="text-xs font-semibold text-nexora-charcoal">No products found</p>

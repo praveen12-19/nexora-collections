@@ -16,20 +16,65 @@ import { ImageGallery } from '../components/product/ImageGallery';
 import { ProductCard } from '../components/product/ProductCard';
 import { AffiliateBadge } from '../components/common/AffiliateBadge';
 import { Badge } from '../components/common/Badge';
+import { ProductDetailsSkeleton } from '../components/common/LoadingSkeleton';
 
 export const ProductDetails: React.FC = () => {
   const { id } = useParams<{ id: string }>();
-  const [product, setProduct] = useState<Product | null>(null);
-  const [relatedProducts, setRelatedProducts] = useState<Product[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
+  const [refreshTick, setRefreshTick] = useState(0);
+  const [product, setProduct] = useState<Product | null>(() =>
+    id ? productService.getCachedProductById(id) : null
+  );
+  const [relatedProducts, setRelatedProducts] = useState<Product[]>(() => {
+    if (!id) return [];
+    const cachedProduct = productService.getCachedProductById(id);
+    if (!cachedProduct) return [];
+    const cachedGenderList = productService.getCachedProducts({ gender: cachedProduct.gender });
+    return cachedGenderList
+      ? cachedGenderList.filter((p) => String(p.id) !== String(cachedProduct.id)).slice(0, 4)
+      : [];
+  });
+  const [isLoading, setIsLoading] = useState<boolean>(() =>
+    id ? productService.getCachedProductById(id) === null : false
+  );
   const [copiedLink, setCopiedLink] = useState(false);
 
   useEffect(() => {
+    return productService.subscribe(() => {
+      setRefreshTick((t) => t + 1);
+    });
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+
     async function loadProduct() {
-      if (!id) return;
+      if (!id) {
+        setProduct(null);
+        setRelatedProducts([]);
+        setIsLoading(false);
+        return;
+      }
+
+      const cached = productService.getCachedProductById(id);
+      if (cached) {
+        setProduct(cached);
+        setIsLoading(false);
+        analyticsService.trackEvent('product_view', cached.id).catch(() => {});
+        try {
+          const related = await productService.getRelatedProducts(cached, 4);
+          if (!cancelled) {
+            setRelatedProducts(related);
+          }
+        } catch (err) {
+          console.error('Failed to load related products:', err);
+        }
+        return;
+      }
+
       setIsLoading(true);
       try {
         const found = await productService.getProductById(id);
+        if (cancelled) return;
         setProduct(found);
 
         if (found) {
@@ -38,18 +83,28 @@ export const ProductDetails: React.FC = () => {
 
           // Fetch related products
           const related = await productService.getRelatedProducts(found, 4);
-          setRelatedProducts(related);
+          if (!cancelled) {
+            setRelatedProducts(related);
+          }
+        } else {
+          setRelatedProducts([]);
         }
       } catch (err) {
         console.error('Failed to load product details:', err);
       } finally {
-        setIsLoading(false);
+        if (!cancelled) {
+          setIsLoading(false);
+        }
       }
     }
 
     loadProduct();
     window.scrollTo({ top: 0, behavior: 'smooth' });
-  }, [id]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [id, refreshTick]);
 
   const lastClickRef = useRef<number>(0);
 
@@ -73,11 +128,7 @@ export const ProductDetails: React.FC = () => {
   };
 
   if (isLoading) {
-    return (
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-16 text-center text-xs text-nexora-muted">
-        Loading product details...
-      </div>
-    );
+    return <ProductDetailsSkeleton />;
   }
 
   if (!product) {

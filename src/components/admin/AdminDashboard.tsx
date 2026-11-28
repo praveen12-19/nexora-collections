@@ -1,10 +1,12 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { AdminSidebar, AdminTab } from './AdminSidebar';
 import { AdminOverview } from './AdminOverview';
 import { ProductManagement } from './ProductManagement';
 import { AdminUser } from '../../types/admin';
 import { Toast } from '../common/Toast';
 import { X, ExternalLink, Menu } from 'lucide-react';
+import { productService } from '../../services/productService';
+import { analyticsService } from '../../services/analyticsService';
 
 interface AdminDashboardProps {
   isOpen: boolean;
@@ -23,6 +25,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
   const [openAddProductImmediately, setOpenAddProductImmediately] = useState(false);
+
+  // Prefetch admin catalog and analytics counts as soon as dashboard opens
+  useEffect(() => {
+    if (isOpen) {
+      productService.prefetchProducts({}, true);
+      analyticsService.prefetchAdminData();
+    }
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
@@ -115,6 +125,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <AdminOverview
               onNavigateToProducts={() => setActiveTab('products')}
               onOpenAddProduct={handleOpenAddProduct}
+              onNotify={showNotification}
             />
           )}
 

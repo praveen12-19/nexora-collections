@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { Navbar } from './Navbar';
 import { Footer } from './Footer';
 import { useAdminShortcut } from '../../hooks/useAdminShortcut';
@@ -6,6 +6,8 @@ import { useAdminAuth } from '../../hooks/useAdminAuth';
 import { useVisitorTracking } from '../../hooks/useVisitorTracking';
 import { AdminLoginModal } from '../admin/AdminLoginModal';
 import { AdminDashboard } from '../admin/AdminDashboard';
+import { productService } from '../../services/productService';
+import { analyticsService } from '../../services/analyticsService';
 
 interface LayoutProps {
   children: React.ReactNode;
@@ -17,6 +19,14 @@ export const Layout: React.FC<LayoutProps> = ({ children }) => {
 
   // Automatic anonymous visitor & page_view tracking
   useVisitorTracking();
+
+  // Warm admin overview counts & catalog in the background once authenticated
+  useEffect(() => {
+    if (isAuthenticated) {
+      productService.prefetchProducts({}, true);
+      analyticsService.prefetchAdminData();
+    }
+  }, [isAuthenticated]);
 
   return (
     <div className="min-h-screen flex flex-col bg-nexora-warmWhite">

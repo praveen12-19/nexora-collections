@@ -31,6 +31,8 @@ export const ImageGallery: React.FC<ImageGalleryProps> = ({ images, productName 
               <img
                 src={getOptimizedImageUrl(img, { width: 160, quality: 'auto' })}
                 alt={`${productName} thumbnail ${idx + 1}`}
+                loading="lazy"
+                decoding="async"
                 className="w-full h-full object-cover object-top"
               />
             </button>

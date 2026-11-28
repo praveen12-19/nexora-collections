@@ -19,16 +19,30 @@ import { formatCurrency } from '../../utils/currency';
 
 export const AnalyticsDashboard: React.FC = () => {
   const [dateFilter, setDateFilter] = useState<AnalyticsDateFilter>('all');
-  const [summary, setSummary] = useState<AnalyticsSummary | null>(null);
-  const [performance, setPerformance] = useState<ProductPerformance[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
+  const [summary, setSummary] = useState<AnalyticsSummary | null>(
+    () => analyticsService.getCachedSummary('all')
+  );
+  const [performance, setPerformance] = useState<ProductPerformance[]>(
+    () => analyticsService.getCachedProductPerformance('all') ?? []
+  );
+  const [isLoading, setIsLoading] = useState<boolean>(
+    () =>
+      analyticsService.getCachedSummary('all') === null ||
+      analyticsService.getCachedProductPerformance('all') === null
+  );
 
-  const loadAnalytics = async () => {
-    setIsLoading(true);
+  const loadAnalytics = async (forceRefresh = false) => {
+    const hasCached =
+      !forceRefresh &&
+      analyticsService.getCachedSummary(dateFilter) !== null &&
+      analyticsService.getCachedProductPerformance(dateFilter) !== null;
+    if (!hasCached) {
+      setIsLoading(true);
+    }
     try {
       const [sum, perf] = await Promise.all([
-        analyticsService.getSummary(dateFilter),
-        analyticsService.getProductPerformance(dateFilter),
+        analyticsService.getSummary(dateFilter, forceRefresh),
+        analyticsService.getProductPerformance(dateFilter, forceRefresh),
       ]);
       setSummary(sum);
       setPerformance(perf);
@@ -40,7 +54,15 @@ export const AnalyticsDashboard: React.FC = () => {
   };
 
   useEffect(() => {
-    loadAnalytics();
+    const cachedSum = analyticsService.getCachedSummary(dateFilter);
+    const cachedPerf = analyticsService.getCachedProductPerformance(dateFilter);
+    if (cachedSum !== null && cachedPerf !== null) {
+      setSummary(cachedSum);
+      setPerformance(cachedPerf);
+      setIsLoading(false);
+      return;
+    }
+    loadAnalytics(false);
   }, [dateFilter]);
 
   // Top performers
@@ -99,7 +121,7 @@ export const AnalyticsDashboard: React.FC = () => {
           ))}
 
           <button
-            onClick={loadAnalytics}
+            onClick={() => loadAnalytics(true)}
             className="p-1.5 text-nexora-muted hover:text-black ml-1 rounded-md"
             title="Refresh Analytics"
           >
@@ -201,6 +223,8 @@ export const AnalyticsDashboard: React.FC = () => {
                   <img
                     src={p.imageUrl || 'https://images.unsplash.com/photo-1490481651871-ab68de25d43d?w=100'}
                     alt={p.productName}
+                    loading="lazy"
+                    decoding="async"
                     className="w-8 h-10 object-cover rounded border border-nexora-border"
                   />
                   <div>
@@ -246,6 +270,8 @@ export const AnalyticsDashboard: React.FC = () => {
                   <img
                     src={p.imageUrl || 'https://images.unsplash.com/photo-1490481651871-ab68de25d43d?w=100'}
                     alt={p.productName}
+                    loading="lazy"
+                    decoding="async"
                     className="w-8 h-10 object-cover rounded border border-nexora-border"
                   />
                   <div>
@@ -326,6 +352,8 @@ export const AnalyticsDashboard: React.FC = () => {
                       <img
                         src={item.imageUrl || 'https://images.unsplash.com/photo-1490481651871-ab68de25d43d?w=100'}
                         alt={item.productName}
+                        loading="lazy"
+                        decoding="async"
                         className="w-8 h-10 object-cover object-top rounded border border-nexora-border"
                       />
                       <span className="font-semibold text-nexora-charcoal block line-clamp-1 max-w-xs">

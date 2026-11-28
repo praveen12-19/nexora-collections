@@ -14,6 +14,34 @@ const LOCAL_ANALYTICS_EVENTS_KEY = 'nexora_analytics_events';
 const LOCAL_CLICK_COUNTS_KEY = 'nexora_affiliate_clicks';
 const CLEARED_AT_KEY = 'nexora_analytics_cleared_at';
 const ADMIN_DEVICE_KEY = 'nexora_admin_device';
+const ANALYTICS_CACHE_TTL_MS = 30 * 1000; // 30 seconds for responsive, instant admin navigation
+
+interface AnalyticsCacheEntry<T> {
+  data: T;
+  timestamp: number;
+}
+
+const summaryCache = new Map<string, AnalyticsCacheEntry<AnalyticsSummary>>();
+const inFlightSummary = new Map<string, Promise<AnalyticsSummary>>();
+let clickCountsCache: AnalyticsCacheEntry<Record<string, number>> | null = null;
+let inFlightClickCounts: Promise<Record<string, number>> | null = null;
+const performanceCache = new Map<string, AnalyticsCacheEntry<ProductPerformance[]>>();
+const inFlightPerformance = new Map<string, Promise<ProductPerformance[]>>();
+let summaryRpcSupported: boolean | null = null;
+let performanceRpcSupported: boolean | null = null;
+
+function isCacheFresh(timestamp: number): boolean {
+  return Date.now() - timestamp < ANALYTICS_CACHE_TTL_MS;
+}
+
+function invalidateAnalyticsCache(): void {
+  summaryCache.clear();
+  inFlightSummary.clear();
+  clickCountsCache = null;
+  inFlightClickCounts = null;
+  performanceCache.clear();
+  inFlightPerformance.clear();
+}
 
 // Check if currently acting as admin to exclude from analytics
 export function isAdminActive(): boolean {
@@ -101,6 +129,7 @@ export const analyticsService = {
     if (eventType === 'affiliate_click' && productId) {
       incrementStoredClickCount(productId);
     }
+    invalidateAnalyticsCache();
 
     // Exclude admin from background page/product browsing metrics, but never block affiliate clicks
     if (isAdminActive() && eventType !== 'affiliate_click') {
@@ -190,6 +219,18 @@ export const analyticsService = {
   clearTodayCounts(): void {
     try {
       localStorage.setItem(CLEARED_AT_KEY, new Date().toISOString());
+      invalidateAnalyticsCache();
+      summaryCache.set('today', {
+        data: {
+          totalVisits: 0,
+          uniqueVisitors: 0,
+          totalProductViews: 0,
+          totalProductClicks: 0,
+          totalAffiliateClicks: 0,
+          clickThroughRate: 0,
+        },
+        timestamp: Date.now(),
+      });
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new Event('nexora_affiliate_click_updated'));
       }
@@ -234,7 +275,8 @@ export const analyticsService = {
         }
       }
 
-      // 3. Dispatch update event to refresh overview instantly
+      // 3. Invalidate cached analytics & dispatch update event to refresh overview instantly
+      invalidateAnalyticsCache();
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new Event('nexora_affiliate_click_updated'));
       }
@@ -244,314 +286,454 @@ export const analyticsService = {
   },
 
   /**
+   * Synchronously read cached analytics summary if fresh.
+   */
+  getCachedSummary(filter: AnalyticsDateFilter = 'all'): AnalyticsSummary | null {
+    const entry = summaryCache.get(filter);
+    if (entry && isCacheFresh(entry.timestamp)) {
+      return entry.data;
+    }
+    return null;
+  },
+
+  /**
+   * Synchronously read cached affiliate click counts if fresh.
+   */
+  getCachedAffiliateClickCounts(): Record<string, number> | null {
+    if (clickCountsCache && isCacheFresh(clickCountsCache.timestamp)) {
+      return clickCountsCache.data;
+    }
+    return null;
+  },
+
+  /**
+   * Synchronously read cached product performance if fresh.
+   */
+  getCachedProductPerformance(filter: AnalyticsDateFilter = 'all'): ProductPerformance[] | null {
+    const entry = performanceCache.get(filter);
+    if (entry && isCacheFresh(entry.timestamp)) {
+      return entry.data;
+    }
+    return null;
+  },
+
+  /**
+   * Warm admin analytics caches in the background without blocking UI.
+   */
+  prefetchAdminData(): void {
+    if (this.getCachedSummary('today') === null) {
+      this.getSummary('today').catch(() => {});
+    }
+    if (this.getCachedAffiliateClickCounts() === null) {
+      this.getAffiliateClickCounts().catch(() => {});
+    }
+  },
+
+  /**
    * Get aggregated summary for the Admin Analytics Dashboard.
    * When filter === 'today', strictly computes 24-hr metrics that reset at EOD (midnight),
    * and respects manual clear timestamps.
    */
-  async getSummary(filter: AnalyticsDateFilter = 'all'): Promise<AnalyticsSummary> {
-    const baseTime = getFilterDate(filter).getTime();
-    let filterTime = baseTime;
-    let isCleared = false;
+  async getSummary(filter: AnalyticsDateFilter = 'all', forceRefresh = false): Promise<AnalyticsSummary> {
+    if (!forceRefresh) {
+      const cached = this.getCachedSummary(filter);
+      if (cached !== null) {
+        return cached;
+      }
 
-    // For 'today', if the user clicked "Clear Count" today, only count events after that timestamp
-    if (filter === 'today') {
-      const clearedAt = getClearedAtTime();
-      if (clearedAt > baseTime) {
-        filterTime = clearedAt;
-        isCleared = true;
+      const existingRequest = inFlightSummary.get(filter);
+      if (existingRequest) {
+        return existingRequest;
       }
     }
-    const filterStartDate = new Date(filterTime).toISOString();
 
-    // 1. Try Supabase aggregation RPC or direct query if authenticated as admin
-    if (isSupabaseConfigured()) {
-      try {
-        const { data: { session } } = await supabase.auth.getSession();
-        if (session?.user) {
-          const { data: rpcData, error: rpcError } = await supabase.rpc('get_analytics_summary', {
-            p_start_time: filterStartDate,
-            p_end_time: new Date().toISOString(),
-          });
+    const fetchPromise = (async (): Promise<AnalyticsSummary> => {
+      const baseTime = getFilterDate(filter).getTime();
+      let filterTime = baseTime;
+      let isCleared = false;
 
-          if (!rpcError && rpcData && rpcData.length > 0) {
-            const row = rpcData[0];
-            const totalVisits = Number(row.total_visits || 0);
-            const uniqueVisitors = Number(row.unique_visitors || 0);
-            const totalProductViews = Number(row.total_product_views || 0);
-            const totalProductClicks = Number(row.total_product_clicks || 0);
-            const totalAffiliateClicks = Number(row.total_affiliate_clicks || 0);
-            const clickThroughRate = totalProductViews > 0
-              ? Math.round((totalAffiliateClicks / totalProductViews) * 1000) / 10
-              : 0;
-
-            return {
-              totalVisits,
-              uniqueVisitors,
-              totalProductViews,
-              totalProductClicks,
-              totalAffiliateClicks,
-              clickThroughRate,
-            };
-          }
-
-          // Direct table query fallback if RPC is not installed in database
-          let query = supabase
-            .from('analytics_events')
-            .select('visitor_id, session_id, event_type, created_at');
-
-          if (isCleared) {
-            query = query.gt('created_at', filterStartDate);
-          } else {
-            query = query.gte('created_at', filterStartDate);
-          }
-
-          const { data: tableData, error: tableError } = await query;
-
-          if (!tableError && Array.isArray(tableData)) {
-            const visitorSet = new Set<string>();
-            const sessionSet = new Set<string>();
-            let pViews = 0;
-            let pClicks = 0;
-            let aClicks = 0;
-
-            for (const row of tableData) {
-              if (row.visitor_id) visitorSet.add(row.visitor_id);
-              if (row.session_id) sessionSet.add(row.session_id);
-              if (row.event_type === 'product_view') pViews++;
-              if (row.event_type === 'product_click') pClicks++;
-              if (row.event_type === 'affiliate_click') aClicks++;
-            }
-
-            // Merge any events saved locally for this timeframe
-            const localEvents = getStoredEvents().filter((e) => {
-              const t = new Date(e.created_at || '').getTime();
-              return isCleared ? t > filterTime : t >= filterTime;
-            });
-            for (const e of localEvents) {
-              if (e.visitor_id) visitorSet.add(e.visitor_id);
-              if (e.session_id) sessionSet.add(e.session_id);
-              if (e.event_type === 'product_view') pViews++;
-              if (e.event_type === 'product_click') pClicks++;
-              if (e.event_type === 'affiliate_click') aClicks++;
-            }
-
-            const ctr = pViews > 0 ? Math.round((aClicks / pViews) * 1000) / 10 : 0;
-            return {
-              totalVisits: sessionSet.size,
-              uniqueVisitors: visitorSet.size,
-              totalProductViews: pViews,
-              totalProductClicks: pClicks,
-              totalAffiliateClicks: aClicks,
-              clickThroughRate: ctr,
-            };
-          }
+      // For 'today', if the user clicked "Clear Count" today, only count events after that timestamp
+      if (filter === 'today') {
+        const clearedAt = getClearedAtTime();
+        if (clearedAt > baseTime) {
+          filterTime = clearedAt;
+          isCleared = true;
         }
-      } catch (err) {
-        console.warn('Supabase summary failed, computing from local:', err);
+      }
+      const filterStartDate = new Date(filterTime).toISOString();
+
+      // 1. Try Supabase aggregation RPC or direct query if authenticated as admin
+      if (isSupabaseConfigured()) {
+        try {
+          const { data: { session } } = await supabase.auth.getSession();
+          if (session?.user) {
+            if (summaryRpcSupported !== false) {
+              const { data: rpcData, error: rpcError } = await supabase.rpc('get_analytics_summary', {
+                p_start_time: filterStartDate,
+                p_end_time: new Date().toISOString(),
+              });
+
+              if (!rpcError && rpcData && rpcData.length > 0) {
+                summaryRpcSupported = true;
+                const row = rpcData[0];
+                const totalVisits = Number(row.total_visits || 0);
+                const uniqueVisitors = Number(row.unique_visitors || 0);
+                const totalProductViews = Number(row.total_product_views || 0);
+                const totalProductClicks = Number(row.total_product_clicks || 0);
+                const totalAffiliateClicks = Number(row.total_affiliate_clicks || 0);
+                const clickThroughRate = totalProductViews > 0
+                  ? Math.round((totalAffiliateClicks / totalProductViews) * 1000) / 10
+                  : 0;
+
+                const result: AnalyticsSummary = {
+                  totalVisits,
+                  uniqueVisitors,
+                  totalProductViews,
+                  totalProductClicks,
+                  totalAffiliateClicks,
+                  clickThroughRate,
+                };
+                summaryCache.set(filter, { data: result, timestamp: Date.now() });
+                return result;
+              }
+
+              if (rpcError) {
+                summaryRpcSupported = false;
+              }
+            }
+
+            // Direct table query fallback if RPC is not installed in database
+            let query = supabase
+              .from('analytics_events')
+              .select('visitor_id, session_id, event_type, created_at');
+
+            if (isCleared) {
+              query = query.gt('created_at', filterStartDate);
+            } else {
+              query = query.gte('created_at', filterStartDate);
+            }
+
+            const { data: tableData, error: tableError } = await query;
+
+            if (!tableError && Array.isArray(tableData)) {
+              const visitorSet = new Set<string>();
+              const sessionSet = new Set<string>();
+              let pViews = 0;
+              let pClicks = 0;
+              let aClicks = 0;
+
+              for (const row of tableData) {
+                if (row.visitor_id) visitorSet.add(row.visitor_id);
+                if (row.session_id) sessionSet.add(row.session_id);
+                if (row.event_type === 'product_view') pViews++;
+                if (row.event_type === 'product_click') pClicks++;
+                if (row.event_type === 'affiliate_click') aClicks++;
+              }
+
+              // Merge any events saved locally for this timeframe
+              const localEvents = getStoredEvents().filter((e) => {
+                const t = new Date(e.created_at || '').getTime();
+                return isCleared ? t > filterTime : t >= filterTime;
+              });
+              for (const e of localEvents) {
+                if (e.visitor_id) visitorSet.add(e.visitor_id);
+                if (e.session_id) sessionSet.add(e.session_id);
+                if (e.event_type === 'product_view') pViews++;
+                if (e.event_type === 'product_click') pClicks++;
+                if (e.event_type === 'affiliate_click') aClicks++;
+              }
+
+              const ctr = pViews > 0 ? Math.round((aClicks / pViews) * 1000) / 10 : 0;
+              const result: AnalyticsSummary = {
+                totalVisits: sessionSet.size,
+                uniqueVisitors: visitorSet.size,
+                totalProductViews: pViews,
+                totalProductClicks: pClicks,
+                totalAffiliateClicks: aClicks,
+                clickThroughRate: ctr,
+              };
+              summaryCache.set(filter, { data: result, timestamp: Date.now() });
+              return result;
+            }
+          }
+        } catch (err) {
+          console.warn('Supabase summary failed, computing from local:', err);
+        }
+      }
+
+      // 2. Local computation fallback
+      const events = getStoredEvents();
+      const filteredEvents = events.filter((e) => {
+        const t = new Date(e.created_at || '').getTime();
+        return isCleared ? t > filterTime : t >= filterTime;
+      });
+
+      const uniqueVisitorSet = new Set<string>();
+      const uniqueSessionSet = new Set<string>();
+      let totalProductViews = 0;
+      let totalProductClicks = 0;
+      let totalAffiliateClicks = 0;
+
+      for (const e of filteredEvents) {
+        if (e.visitor_id) uniqueVisitorSet.add(e.visitor_id);
+        if (e.session_id) uniqueSessionSet.add(e.session_id);
+
+        if (e.event_type === 'product_view') totalProductViews++;
+        if (e.event_type === 'product_click') totalProductClicks++;
+        if (e.event_type === 'affiliate_click') totalAffiliateClicks++;
+      }
+
+      const clickThroughRate = totalProductViews > 0
+        ? Math.round((totalAffiliateClicks / totalProductViews) * 1000) / 10
+        : 0;
+
+      const result: AnalyticsSummary = {
+        totalVisits: uniqueSessionSet.size,
+        uniqueVisitors: uniqueVisitorSet.size,
+        totalProductViews,
+        totalProductClicks,
+        totalAffiliateClicks,
+        clickThroughRate,
+      };
+      summaryCache.set(filter, { data: result, timestamp: Date.now() });
+      return result;
+    })();
+
+    inFlightSummary.set(filter, fetchPromise);
+
+    try {
+      return await fetchPromise;
+    } finally {
+      if (inFlightSummary.get(filter) === fetchPromise) {
+        inFlightSummary.delete(filter);
       }
     }
-
-    // 2. Local computation fallback
-    const events = getStoredEvents();
-    const filteredEvents = events.filter((e) => {
-      const t = new Date(e.created_at || '').getTime();
-      return isCleared ? t > filterTime : t >= filterTime;
-    });
-
-    const uniqueVisitorSet = new Set<string>();
-    const uniqueSessionSet = new Set<string>();
-    let totalProductViews = 0;
-    let totalProductClicks = 0;
-    let totalAffiliateClicks = 0;
-
-    for (const e of filteredEvents) {
-      if (e.visitor_id) uniqueVisitorSet.add(e.visitor_id);
-      if (e.session_id) uniqueSessionSet.add(e.session_id);
-
-      if (e.event_type === 'product_view') totalProductViews++;
-      if (e.event_type === 'product_click') totalProductClicks++;
-      if (e.event_type === 'affiliate_click') totalAffiliateClicks++;
-    }
-
-    const clickThroughRate = totalProductViews > 0
-      ? Math.round((totalAffiliateClicks / totalProductViews) * 1000) / 10
-      : 0;
-
-    return {
-      totalVisits: uniqueSessionSet.size,
-      uniqueVisitors: uniqueVisitorSet.size,
-      totalProductViews,
-      totalProductClicks,
-      totalAffiliateClicks,
-      clickThroughRate,
-    };
   },
 
   /**
    * Get product performance table data.
    */
-  async getProductPerformance(filter: AnalyticsDateFilter = 'all'): Promise<ProductPerformance[]> {
-    const filterStartDate = getFilterDate(filter).toISOString();
+  async getProductPerformance(
+    filter: AnalyticsDateFilter = 'all',
+    forceRefresh = false
+  ): Promise<ProductPerformance[]> {
+    if (!forceRefresh) {
+      const cached = this.getCachedProductPerformance(filter);
+      if (cached !== null) {
+        return cached;
+      }
 
-    if (isSupabaseConfigured()) {
-      try {
-        const { data: { session } } = await supabase.auth.getSession();
-        if (session?.user) {
-          const { data, error } = await supabase.rpc('get_product_performance', {
-            p_start_time: filterStartDate,
-            p_end_time: new Date().toISOString(),
-          });
+      const existingRequest = inFlightPerformance.get(filter);
+      if (existingRequest) {
+        return existingRequest;
+      }
+    }
 
-          if (!error && data) {
-            return data.map((item: any) => {
-              const views = Number(item.total_views || 0);
-              const affClicks = Number(item.affiliate_clicks || 0);
-              const conversionRate = views > 0 ? Math.round((affClicks / views) * 1000) / 10 : 0;
-              const images = Array.isArray(item.images) ? item.images : JSON.parse(item.images || '[]');
+    const fetchPromise = (async (): Promise<ProductPerformance[]> => {
+      const filterStartDate = getFilterDate(filter).toISOString();
 
-              return {
-                productId: item.product_id,
-                productName: item.product_name,
-                category: item.category,
-                gender: item.gender,
-                price: Number(item.price),
-                imageUrl: images[0] || '',
-                totalViews: views,
-                uniqueVisitors: Number(item.unique_visitors || 0),
-                productClicks: Number(item.product_clicks || 0),
-                affiliateClicks: affClicks,
-                conversionRate,
-              };
+      if (isSupabaseConfigured() && performanceRpcSupported !== false) {
+        try {
+          const { data: { session } } = await supabase.auth.getSession();
+          if (session?.user) {
+            const { data, error } = await supabase.rpc('get_product_performance', {
+              p_start_time: filterStartDate,
+              p_end_time: new Date().toISOString(),
             });
+
+            if (!error && data) {
+              performanceRpcSupported = true;
+              const mapped: ProductPerformance[] = data.map((item: any) => {
+                const views = Number(item.total_views || 0);
+                const affClicks = Number(item.affiliate_clicks || 0);
+                const conversionRate = views > 0 ? Math.round((affClicks / views) * 1000) / 10 : 0;
+                const images = Array.isArray(item.images) ? item.images : JSON.parse(item.images || '[]');
+
+                return {
+                  productId: item.product_id,
+                  productName: item.product_name,
+                  category: item.category,
+                  gender: item.gender,
+                  price: Number(item.price),
+                  imageUrl: images[0] || '',
+                  totalViews: views,
+                  uniqueVisitors: Number(item.unique_visitors || 0),
+                  productClicks: Number(item.product_clicks || 0),
+                  affiliateClicks: affClicks,
+                  conversionRate,
+                };
+              });
+              performanceCache.set(filter, { data: mapped, timestamp: Date.now() });
+              return mapped;
+            }
+
+            if (error) {
+              performanceRpcSupported = false;
+            }
           }
+        } catch (err) {
+          console.warn('Supabase product performance RPC failed, computing local:', err);
         }
-      } catch (err) {
-        console.warn('Supabase product performance RPC failed, computing local:', err);
+      }
+
+      // Local computation
+      const events = getStoredEvents();
+      const filterTime = getFilterDate(filter).getTime();
+      const filteredEvents = events.filter((e) => new Date(e.created_at || '').getTime() >= filterTime);
+
+      // Get current products from catalog v2 or legacy storage
+      const rawProducts = localStorage.getItem('nexora_catalog_v2') || localStorage.getItem('nexora_local_products');
+      const products = rawProducts ? JSON.parse(rawProducts) : INITIAL_PRODUCTS;
+      const fastClickCounts = getStoredClickCounts();
+
+      const performanceMap = new Map<string, {
+        totalViews: number;
+        visitors: Set<string>;
+        productClicks: number;
+        affiliateClicks: number;
+      }>();
+
+      for (const p of products) {
+        performanceMap.set(p.id, {
+          totalViews: 0,
+          visitors: new Set(),
+          productClicks: 0,
+          affiliateClicks: fastClickCounts[p.id] || 0,
+        });
+      }
+
+      for (const e of filteredEvents) {
+        if (!e.product_id || !performanceMap.has(e.product_id)) continue;
+        const stats = performanceMap.get(e.product_id)!;
+
+        if (e.event_type === 'product_view') {
+          stats.totalViews++;
+          stats.visitors.add(e.visitor_id);
+        } else if (e.event_type === 'product_click') {
+          stats.productClicks++;
+        } else if (e.event_type === 'affiliate_click') {
+          stats.affiliateClicks = Math.max(stats.affiliateClicks, (stats.affiliateClicks || 0) + 1);
+        }
+      }
+
+      const result: ProductPerformance[] = [];
+      for (const p of products) {
+        const stats = performanceMap.get(p.id)!;
+        const conversionRate = stats.totalViews > 0
+          ? Math.round((stats.affiliateClicks / stats.totalViews) * 1000) / 10
+          : 0;
+
+        result.push({
+          productId: p.id,
+          productName: p.name,
+          category: p.category,
+          gender: p.gender,
+          price: p.price,
+          imageUrl: p.images[0] || '',
+          totalViews: stats.totalViews,
+          uniqueVisitors: stats.visitors.size,
+          productClicks: stats.productClicks,
+          affiliateClicks: stats.affiliateClicks,
+          conversionRate,
+        });
+      }
+
+      result.sort((a, b) => b.affiliateClicks - a.affiliateClicks || b.totalViews - a.totalViews);
+      performanceCache.set(filter, { data: result, timestamp: Date.now() });
+      return result;
+    })();
+
+    inFlightPerformance.set(filter, fetchPromise);
+
+    try {
+      return await fetchPromise;
+    } finally {
+      if (inFlightPerformance.get(filter) === fetchPromise) {
+        inFlightPerformance.delete(filter);
       }
     }
-
-    // Local computation
-    const events = getStoredEvents();
-    const filterTime = getFilterDate(filter).getTime();
-    const filteredEvents = events.filter((e) => new Date(e.created_at || '').getTime() >= filterTime);
-
-    // Get current products from catalog v2 or legacy storage
-    const rawProducts = localStorage.getItem('nexora_catalog_v2') || localStorage.getItem('nexora_local_products');
-    const products = rawProducts ? JSON.parse(rawProducts) : INITIAL_PRODUCTS;
-    const fastClickCounts = getStoredClickCounts();
-
-    const performanceMap = new Map<string, {
-      totalViews: number;
-      visitors: Set<string>;
-      productClicks: number;
-      affiliateClicks: number;
-    }>();
-
-    for (const p of products) {
-      performanceMap.set(p.id, {
-        totalViews: 0,
-        visitors: new Set(),
-        productClicks: 0,
-        affiliateClicks: fastClickCounts[p.id] || 0,
-      });
-    }
-
-    for (const e of filteredEvents) {
-      if (!e.product_id || !performanceMap.has(e.product_id)) continue;
-      const stats = performanceMap.get(e.product_id)!;
-
-      if (e.event_type === 'product_view') {
-        stats.totalViews++;
-        stats.visitors.add(e.visitor_id);
-      } else if (e.event_type === 'product_click') {
-        stats.productClicks++;
-      } else if (e.event_type === 'affiliate_click') {
-        stats.affiliateClicks = Math.max(stats.affiliateClicks, (stats.affiliateClicks || 0) + 1);
-      }
-    }
-
-    const result: ProductPerformance[] = [];
-    for (const p of products) {
-      const stats = performanceMap.get(p.id)!;
-      const conversionRate = stats.totalViews > 0
-        ? Math.round((stats.affiliateClicks / stats.totalViews) * 1000) / 10
-        : 0;
-
-      result.push({
-        productId: p.id,
-        productName: p.name,
-        category: p.category,
-        gender: p.gender,
-        price: p.price,
-        imageUrl: p.images[0] || '',
-        totalViews: stats.totalViews,
-        uniqueVisitors: stats.visitors.size,
-        productClicks: stats.productClicks,
-        affiliateClicks: stats.affiliateClicks,
-        conversionRate,
-      });
-    }
-
-    result.sort((a, b) => b.affiliateClicks - a.affiliateClicks || b.totalViews - a.totalViews);
-    return result;
   },
 
   /**
    * Get affiliate click counts keyed by product ID: { [productId: string]: number }
    * Merges local instant click counts, local recorded events, and Supabase cloud events.
    */
-  async getAffiliateClickCounts(): Promise<Record<string, number>> {
-    const counts: Record<string, number> = {};
+  async getAffiliateClickCounts(forceRefresh = false): Promise<Record<string, number>> {
+    if (!forceRefresh) {
+      const cached = this.getCachedAffiliateClickCounts();
+      if (cached !== null) {
+        return cached;
+      }
 
-    // 1. Load fast local click counts
-    const localFastCounts = getStoredClickCounts();
-    for (const [id, count] of Object.entries(localFastCounts)) {
-      counts[id] = count;
-    }
-
-    // 2. Scan local stored events
-    const events = getStoredEvents();
-    const eventCounts: Record<string, number> = {};
-    for (const e of events) {
-      if (e.product_id && e.event_type === 'affiliate_click') {
-        eventCounts[e.product_id] = (eventCounts[e.product_id] || 0) + 1;
+      if (inFlightClickCounts) {
+        return inFlightClickCounts;
       }
     }
-    for (const [id, count] of Object.entries(eventCounts)) {
-      counts[id] = Math.max(counts[id] || 0, count);
-    }
 
-    // 3. If Supabase is configured and authenticated as admin, fetch cloud click counts and merge
-    if (isSupabaseConfigured()) {
-      try {
-        const { data: { session } } = await supabase.auth.getSession();
-        if (session?.user) {
-          const { data, error } = await supabase
-            .from('analytics_events')
-            .select('product_id')
-            .eq('event_type', 'affiliate_click');
+    const fetchPromise = (async (): Promise<Record<string, number>> => {
+      const counts: Record<string, number> = {};
 
-          if (!error && Array.isArray(data)) {
-            const cloudCounts: Record<string, number> = {};
-            for (const row of data) {
-              if (row.product_id) {
-                const pId = String(row.product_id);
-                cloudCounts[pId] = (cloudCounts[pId] || 0) + 1;
-              }
-            }
-            // Merge: ensure counts reflect both cloud and local clicks
-            for (const [id, count] of Object.entries(cloudCounts)) {
-              counts[id] = Math.max(counts[id] || 0, count);
-            }
-          } else if (error) {
-            console.warn('Supabase affiliate click counts query warning:', error.message);
-          }
+      // 1. Load fast local click counts
+      const localFastCounts = getStoredClickCounts();
+      for (const [id, count] of Object.entries(localFastCounts)) {
+        counts[id] = count;
+      }
+
+      // 2. Scan local stored events
+      const events = getStoredEvents();
+      const eventCounts: Record<string, number> = {};
+      for (const e of events) {
+        if (e.product_id && e.event_type === 'affiliate_click') {
+          eventCounts[e.product_id] = (eventCounts[e.product_id] || 0) + 1;
         }
-      } catch (err) {
-        console.warn('Supabase affiliate click counts query failed, using local fallback:', err);
+      }
+      for (const [id, count] of Object.entries(eventCounts)) {
+        counts[id] = Math.max(counts[id] || 0, count);
+      }
+
+      // 3. If Supabase is configured and authenticated as admin, fetch cloud click counts and merge
+      if (isSupabaseConfigured()) {
+        try {
+          const { data: { session } } = await supabase.auth.getSession();
+          if (session?.user) {
+            const { data, error } = await supabase
+              .from('analytics_events')
+              .select('product_id')
+              .eq('event_type', 'affiliate_click');
+
+            if (!error && Array.isArray(data)) {
+              const cloudCounts: Record<string, number> = {};
+              for (const row of data) {
+                if (row.product_id) {
+                  const pId = String(row.product_id);
+                  cloudCounts[pId] = (cloudCounts[pId] || 0) + 1;
+                }
+              }
+              // Merge: ensure counts reflect both cloud and local clicks
+              for (const [id, count] of Object.entries(cloudCounts)) {
+                counts[id] = Math.max(counts[id] || 0, count);
+              }
+            } else if (error) {
+              console.warn('Supabase affiliate click counts query warning:', error.message);
+            }
+          }
+        } catch (err) {
+          console.warn('Supabase affiliate click counts query failed, using local fallback:', err);
+        }
+      }
+
+      clickCountsCache = { data: counts, timestamp: Date.now() };
+      return counts;
+    })();
+
+    inFlightClickCounts = fetchPromise;
+
+    try {
+      return await fetchPromise;
+    } finally {
+      if (inFlightClickCounts === fetchPromise) {
+        inFlightClickCounts = null;
       }
     }
-
-    return counts;
   },
 };

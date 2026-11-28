@@ -4,43 +4,73 @@ import { HeartHandshake, ArrowRight } from 'lucide-react';
 import { Product } from '../types/product';
 import { productService } from '../services/productService';
 import { ProductCard } from '../components/product/ProductCard';
+import { ProductGridSkeleton } from '../components/common/LoadingSkeleton';
+
+function filterCouplesProducts(list: Product[]): Product[] {
+  return list.filter(
+    (p) =>
+      p.gender === 'couples' ||
+      p.gender === 'unisex' ||
+      p.category.toLowerCase().includes('couple') ||
+      p.name.toLowerCase().includes('couple')
+  );
+}
 
 export const Collections: React.FC = () => {
-  const [products, setProducts] = useState<Product[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
+  const [refreshTick, setRefreshTick] = useState(0);
+  const [products, setProducts] = useState<Product[]>(() => {
+    const cached = productService.getCachedProducts();
+    return cached ? filterCouplesProducts(cached) : [];
+  });
+  const [isLoading, setIsLoading] = useState<boolean>(
+    () => productService.getCachedProducts() === null
+  );
 
   useEffect(() => {
-    async function loadCouplesProducts() {
-      setIsLoading(true);
-      try {
-        // Query products for couples collection
-        const list = await productService.getProducts();
-        const couplesList = list.filter(
-          (p) =>
-            p.gender === 'couples' ||
-            p.gender === 'unisex' ||
-            p.category.toLowerCase().includes('couple') ||
-            p.name.toLowerCase().includes('couple')
-        );
-        setProducts(couplesList);
-      } catch (err) {
-        console.error('Failed to load couples collection products:', err);
-      } finally {
-        setIsLoading(false);
-      }
-    }
-
-    loadCouplesProducts();
+    return productService.subscribe(() => {
+      setRefreshTick((t) => t + 1);
+    });
   }, []);
 
-  // Loading state
+  useEffect(() => {
+    let cancelled = false;
+    const cached = productService.getCachedProducts();
+
+    if (cached !== null) {
+      setProducts(filterCouplesProducts(cached));
+      setIsLoading(false);
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    setIsLoading(true);
+
+    productService
+      .getProducts()
+      .then((list) => {
+        if (!cancelled) {
+          setProducts(filterCouplesProducts(list));
+          setIsLoading(false);
+        }
+      })
+      .catch((err) => {
+        console.error('Failed to load couples collection products:', err);
+        if (!cancelled) {
+          setIsLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshTick]);
+
+  // Skeleton loading state
   if (isLoading) {
     return (
-      <div className="min-h-[65vh] flex flex-col items-center justify-center px-4">
-        <div className="w-8 h-8 border-2 border-nexora-border border-t-amber-500 rounded-full animate-spin" />
-        <span className="mt-3 text-xs tracking-widest uppercase text-nexora-muted font-medium">
-          Loading Collection...
-        </span>
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 md:py-12 min-h-[70vh]">
+        <ProductGridSkeleton count={8} />
       </div>
     );
   }

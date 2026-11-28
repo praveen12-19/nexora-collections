@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useSearchParams, useLocation, useNavigate } from 'react-router-dom';
 import { 
   Filter, 
@@ -9,7 +9,7 @@ import {
   ArrowUpDown,
   RotateCcw
 } from 'lucide-react';
-import { Product, Gender } from '../types/product';
+import { Product, Gender, ProductFilterOptions } from '../types/product';
 import { productService } from '../services/productService';
 import { ProductGrid } from '../components/product/ProductGrid';
 
@@ -36,9 +36,8 @@ export const Shop: React.FC<ShopProps> = ({ defaultGender }) => {
   const [searchParams, setSearchParams] = useSearchParams();
   const location = useLocation();
   const navigate = useNavigate();
-  const [products, setProducts] = useState<Product[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
   const [mobileFilterOpen, setMobileFilterOpen] = useState(false);
+  const [refreshTick, setRefreshTick] = useState(0);
 
   // Automatic redirect if accessed via query string to keep URL clean and active links accurate
   useEffect(() => {
@@ -67,6 +66,7 @@ export const Shop: React.FC<ShopProps> = ({ defaultGender }) => {
       : undefined;
 
   const searchQuery = searchParams.get('search') || '';
+  const [searchInput, setSearchInput] = useState(searchQuery);
   const selectedCategory = searchParams.get('category') || 'All';
   const selectedGender: Gender | 'all' =
     routeGender ||
@@ -77,56 +77,128 @@ export const Shop: React.FC<ShopProps> = ({ defaultGender }) => {
   const onlyFeatured = searchParams.get('featured') === 'true';
   const onlyTrending = searchParams.get('trending') === 'true';
 
+  // Keep local search input aligned with URL (e.g. Reset Filters button)
   useEffect(() => {
-    async function loadProducts() {
-      setIsLoading(true);
-      try {
-        const list = await productService.getProducts({
-          search: searchQuery,
-          category: selectedCategory === 'All' ? undefined : selectedCategory,
-          gender: selectedGender === 'all' ? undefined : selectedGender,
-          sortBy,
-          featured: onlyFeatured ? true : undefined,
-          trending: onlyTrending ? true : undefined,
-        });
-        setProducts(list);
-      } catch (err) {
+    setSearchInput(searchQuery);
+  }, [searchQuery]);
+
+  const updateParam = useCallback(
+    (key: string, value: string | null) => {
+      setSearchParams((prev) => {
+        const newParams = new URLSearchParams(prev);
+        if (!value || value === 'All' || value === 'all' || value === 'false') {
+          newParams.delete(key);
+        } else {
+          newParams.set(key, value);
+        }
+        return newParams;
+      });
+    },
+    [setSearchParams]
+  );
+
+  // Debounce search query URL updates so typing does not fire Supabase requests on every keystroke
+  useEffect(() => {
+    if (searchInput === searchQuery) return;
+    const timer = window.setTimeout(() => {
+      updateParam('search', searchInput || null);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [searchInput, searchQuery, updateParam]);
+
+  const filterOptions = useMemo<ProductFilterOptions>(
+    () => ({
+      search: searchQuery || undefined,
+      category: selectedCategory === 'All' ? undefined : selectedCategory,
+      gender: selectedGender === 'all' ? undefined : selectedGender,
+      sortBy,
+      featured: onlyFeatured ? true : undefined,
+      trending: onlyTrending ? true : undefined,
+    }),
+    [searchQuery, selectedCategory, selectedGender, sortBy, onlyFeatured, onlyTrending]
+  );
+
+  const filterKey = useMemo(() => JSON.stringify(filterOptions), [filterOptions]);
+
+  const [fetchState, setFetchState] = useState<{
+    key: string;
+    products: Product[];
+    isLoading: boolean;
+  }>(() => {
+    const cached = productService.getCachedProducts(filterOptions);
+    return {
+      key: filterKey,
+      products: cached ?? [],
+      isLoading: cached === null,
+    };
+  });
+
+  // Subscribe to cache invalidations (admin add/edit/delete)
+  useEffect(() => {
+    return productService.subscribe(() => {
+      setRefreshTick((t) => t + 1);
+    });
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const cached = productService.getCachedProducts(filterOptions);
+
+    if (cached !== null) {
+      setFetchState({ key: filterKey, products: cached, isLoading: false });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    setFetchState({ key: filterKey, products: [], isLoading: true });
+
+    productService
+      .getProducts(filterOptions)
+      .then((list) => {
+        if (!cancelled) {
+          setFetchState({ key: filterKey, products: list, isLoading: false });
+        }
+      })
+      .catch((err) => {
         console.error('Failed to load shop products:', err);
-      } finally {
-        setIsLoading(false);
+        if (!cancelled) {
+          setFetchState({ key: filterKey, products: [], isLoading: false });
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [filterKey, filterOptions, refreshTick]);
+
+  // Synchronously resolve display state to prevent flashing previous category products
+  const isSynced = fetchState.key === filterKey;
+  const cachedForCurrent = isSynced ? null : productService.getCachedProducts(filterOptions);
+  const products = isSynced ? fetchState.products : (cachedForCurrent ?? []);
+  const isLoading = isSynced ? fetchState.isLoading : (cachedForCurrent === null);
+
+  const handleGenderChange = useCallback(
+    (g: Gender | 'all') => {
+      const newParams = new URLSearchParams(searchParams);
+      newParams.delete('gender');
+      const queryString = newParams.toString() ? `?${newParams.toString()}` : '';
+
+      if (g === 'men') {
+        navigate(`/men${queryString}`);
+      } else if (g === 'women') {
+        navigate(`/women${queryString}`);
+      } else {
+        navigate(`/shop${queryString}`);
       }
-    }
+    },
+    [searchParams, navigate]
+  );
 
-    loadProducts();
-  }, [searchQuery, selectedCategory, selectedGender, sortBy, onlyFeatured, onlyTrending]);
-
-  const updateParam = (key: string, value: string | null) => {
-    const newParams = new URLSearchParams(searchParams);
-    if (!value || value === 'All' || value === 'all' || value === 'false') {
-      newParams.delete(key);
-    } else {
-      newParams.set(key, value);
-    }
-    setSearchParams(newParams);
-  };
-
-  const handleGenderChange = (g: Gender | 'all') => {
-    const newParams = new URLSearchParams(searchParams);
-    newParams.delete('gender');
-    const queryString = newParams.toString() ? `?${newParams.toString()}` : '';
-
-    if (g === 'men') {
-      navigate(`/men${queryString}`);
-    } else if (g === 'women') {
-      navigate(`/women${queryString}`);
-    } else {
-      navigate(`/shop${queryString}`);
-    }
-  };
-
-  const resetAllFilters = () => {
+  const resetAllFilters = useCallback(() => {
+    setSearchInput('');
     setSearchParams(new URLSearchParams());
-  };
+  }, [setSearchParams]);
 
   const hasActiveFilters = Boolean(
     searchQuery ||
@@ -167,14 +239,17 @@ export const Shop: React.FC<ShopProps> = ({ defaultGender }) => {
           <Search className="w-4 h-4 text-nexora-muted absolute left-3 top-3 pointer-events-none" />
           <input
             type="text"
-            value={searchQuery}
-            onChange={(e) => updateParam('search', e.target.value)}
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
             placeholder="Search dresses, linen, kurtis..."
             className="w-full pl-9 pr-3.5 py-2 bg-nexora-warmWhite border border-nexora-border rounded-lg text-xs focus:outline-none focus:border-nexora-primary focus:bg-white transition-all"
           />
-          {searchQuery && (
+          {searchInput && (
             <button
-              onClick={() => updateParam('search', null)}
+              onClick={() => {
+                setSearchInput('');
+                updateParam('search', null);
+              }}
               className="absolute right-3 top-3 text-neutral-400 hover:text-black"
             >
               <X className="w-3.5 h-3.5" />
@@ -309,8 +384,14 @@ export const Shop: React.FC<ShopProps> = ({ defaultGender }) => {
           {/* Active Filter Summary Banner */}
           <div className="flex items-center justify-between text-xs text-nexora-muted">
             <span>
-              Showing <strong className="text-nexora-charcoal">{products.length}</strong> product
-              {products.length !== 1 ? 's' : ''}
+              {isLoading ? (
+                <span>Loading products...</span>
+              ) : (
+                <>
+                  Showing <strong className="text-nexora-charcoal">{products.length}</strong> product
+                  {products.length !== 1 ? 's' : ''}
+                </>
+              )}
             </span>
             {hasActiveFilters && (
               <button

@@ -1,26 +1,37 @@
 import React from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowUpRight } from 'lucide-react';
+import { productService } from '../services/productService';
+import { ProductFilterOptions } from '../types/product';
 
 export const Home: React.FC = () => {
-  const collectionBoxes = [
+  const collectionBoxes: Array<{
+    title: string;
+    image: string;
+    path: string;
+    position: string;
+    prefetchOptions: ProductFilterOptions;
+  }> = [
     {
       title: "Men's Collection",
       image: '/images/men-collection.jpg',
       path: '/men',
       position: 'object-[center_20%]',
+      prefetchOptions: { gender: 'men' },
     },
     {
       title: "Women's Collection",
       image: '/images/women-collection.jpg',
       path: '/women',
       position: 'object-top',
+      prefetchOptions: { gender: 'women' },
     },
     {
       title: 'Couples Collection',
       image: '/images/couples-collection.jpg',
       path: '/collections',
       position: 'object-[center_20%]',
+      prefetchOptions: {},
     },
   ];
 
@@ -48,12 +59,15 @@ export const Home: React.FC = () => {
             <Link
               key={box.title}
               to={box.path}
+              onMouseEnter={() => productService.prefetchProducts(box.prefetchOptions)}
+              onFocus={() => productService.prefetchProducts(box.prefetchOptions)}
               className="group relative rounded-xl sm:rounded-2xl overflow-hidden shadow-sm hover:shadow-xl transition-all duration-300 border border-nexora-border/70 flex flex-col justify-end h-28 sm:h-36 md:h-auto md:aspect-[3/4] bg-nexora-primary"
             >
               {/* Background Photo */}
               <img
                 src={box.image}
                 alt={box.title}
+                decoding="async"
                 className={`absolute inset-0 w-full h-full object-cover ${box.position} sm:object-top transition-transform duration-700 group-hover:scale-105`}
               />
 

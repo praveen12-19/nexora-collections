@@ -9,7 +9,8 @@ import {
   ArrowRight,
   MousePointerClick,
   Clock,
-  RotateCcw
+  RotateCcw,
+  X
 } from 'lucide-react';
 import { Product } from '../../types/product';
 import { AnalyticsSummary } from '../../types/analytics';
@@ -19,22 +20,40 @@ import { analyticsService } from '../../services/analyticsService';
 interface AdminOverviewProps {
   onNavigateToProducts: () => void;
   onOpenAddProduct: () => void;
+  onNotify?: (msg: string, type?: 'success' | 'error') => void;
 }
 
 export const AdminOverview: React.FC<AdminOverviewProps> = ({
   onNavigateToProducts,
   onOpenAddProduct,
+  onNotify,
 }) => {
-  const [products, setProducts] = useState<Product[]>([]);
-  const [summary, setSummary] = useState<AnalyticsSummary | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
+  const [products, setProducts] = useState<Product[]>(
+    () => productService.getCachedProducts({}, true) ?? []
+  );
+  const [summary, setSummary] = useState<AnalyticsSummary | null>(
+    () => analyticsService.getCachedSummary('today')
+  );
+  const [isLoading, setIsLoading] = useState<boolean>(
+    () =>
+      productService.getCachedProducts({}, true) === null ||
+      analyticsService.getCachedSummary('today') === null
+  );
+  const [showClearConfirm, setShowClearConfirm] = useState(false);
 
-  const loadData = async () => {
-    setIsLoading(true);
+  const loadData = async (silent = false, forceRefresh = false) => {
+    if (!silent) {
+      const hasCachedProducts = productService.getCachedProducts({}, true) !== null;
+      const hasCachedSummary = analyticsService.getCachedSummary('today') !== null;
+      if (!hasCachedProducts || !hasCachedSummary) {
+        setIsLoading(true);
+      }
+    }
+
     try {
       const [prodList, analyticsSummary] = await Promise.all([
-        productService.getProducts({}, true),
-        analyticsService.getSummary('today'), // Strictly today's 24-hr metrics (EOD reset)
+        productService.getProducts({}, true, forceRefresh),
+        analyticsService.getSummary('today', forceRefresh), // Strictly today's 24-hr metrics (EOD reset)
       ]);
       setProducts(prodList);
       setSummary(analyticsSummary);
@@ -46,29 +65,62 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
   };
 
   const handleClearTodayCounts = () => {
-    if (window.confirm("Are you sure you want to clear today's activity counts? All visits, visitors, views, and link clicks will reset to 0.")) {
-      analyticsService.clearTodayCounts();
-      setSummary({
-        totalVisits: 0,
-        uniqueVisitors: 0,
-        totalProductViews: 0,
-        totalProductClicks: 0,
-        totalAffiliateClicks: 0,
-        clickThroughRate: 0,
-      });
-    }
+    setShowClearConfirm(true);
+  };
+
+  const confirmClearTodayCounts = () => {
+    analyticsService.clearTodayCounts();
+    setSummary({
+      totalVisits: 0,
+      uniqueVisitors: 0,
+      totalProductViews: 0,
+      totalProductClicks: 0,
+      totalAffiliateClicks: 0,
+      clickThroughRate: 0,
+    });
+    setShowClearConfirm(false);
+    onNotify?.("Today's activity counts have been reset to 0.", 'success');
   };
 
   useEffect(() => {
-    loadData();
+    if (!showClearConfirm) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowClearConfirm(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [showClearConfirm]);
 
-    // Auto-refresh when tab regains focus or when an affiliate click is logged
-    const handleFocus = () => loadData();
-    window.addEventListener('focus', handleFocus);
-    window.addEventListener('nexora_affiliate_click_updated', handleFocus);
+  useEffect(() => {
+    let cancelled = false;
+
+    const cachedProducts = productService.getCachedProducts({}, true);
+    const cachedSummary = analyticsService.getCachedSummary('today');
+    if (cachedProducts !== null && cachedSummary !== null) {
+      setProducts(cachedProducts);
+      setSummary(cachedSummary);
+      setIsLoading(false);
+    } else {
+      loadData(false, false);
+    }
+
+    const unsubProducts = productService.subscribe(() => {
+      if (!cancelled) loadData(true, false);
+    });
+
+    // Silently refresh counts in background when tab regains focus or when an affiliate click is logged
+    const handleSilentRefresh = () => {
+      if (!cancelled) loadData(true, true);
+    };
+    window.addEventListener('focus', handleSilentRefresh);
+    window.addEventListener('nexora_affiliate_click_updated', handleSilentRefresh);
     return () => {
-      window.removeEventListener('focus', handleFocus);
-      window.removeEventListener('nexora_affiliate_click_updated', handleFocus);
+      cancelled = true;
+      unsubProducts();
+      window.removeEventListener('focus', handleSilentRefresh);
+      window.removeEventListener('nexora_affiliate_click_updated', handleSilentRefresh);
     };
   }, []);
 
@@ -130,7 +182,11 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
               <TrendingUp className="w-4 h-4 text-blue-600" />
             </div>
             <div className="text-2xl font-bold text-nexora-charcoal">
-              {isLoading ? '...' : summary?.totalVisits ?? 0}
+              {isLoading && summary === null ? (
+                <span className="inline-block h-7 w-10 bg-nexora-beige/80 rounded animate-pulse align-middle" />
+              ) : (
+                summary?.totalVisits ?? 0
+              )}
             </div>
             <div className="text-[10px] text-nexora-muted mt-1">
               Sessions today
@@ -144,7 +200,11 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
               <Users className="w-4 h-4 text-indigo-600" />
             </div>
             <div className="text-2xl font-bold text-nexora-charcoal">
-              {isLoading ? '...' : summary?.uniqueVisitors ?? 0}
+              {isLoading && summary === null ? (
+                <span className="inline-block h-7 w-10 bg-nexora-beige/80 rounded animate-pulse align-middle" />
+              ) : (
+                summary?.uniqueVisitors ?? 0
+              )}
             </div>
             <div className="text-[10px] text-nexora-muted mt-1">
               Devices today
@@ -158,7 +218,11 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
               <Eye className="w-4 h-4 text-amber-600" />
             </div>
             <div className="text-2xl font-bold text-nexora-charcoal">
-              {isLoading ? '...' : summary?.totalProductViews ?? 0}
+              {isLoading && summary === null ? (
+                <span className="inline-block h-7 w-10 bg-nexora-beige/80 rounded animate-pulse align-middle" />
+              ) : (
+                summary?.totalProductViews ?? 0
+              )}
             </div>
             <div className="text-[10px] text-nexora-muted mt-1">
               Detail hits today
@@ -172,7 +236,11 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
               <MousePointerClick className="w-4 h-4 text-pink-600" />
             </div>
             <div className="text-2xl font-bold text-pink-700">
-              {isLoading ? '...' : summary?.totalAffiliateClicks ?? 0}
+              {isLoading && summary === null ? (
+                <span className="inline-block h-7 w-10 bg-pink-100 rounded animate-pulse align-middle" />
+              ) : (
+                summary?.totalAffiliateClicks ?? 0
+              )}
             </div>
             <div className="text-[10px] text-pink-600 mt-1">
               Affiliate clicks today
@@ -211,6 +279,24 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-nexora-border/50">
+              {isLoading && products.length === 0 && (
+                Array.from({ length: 4 }).map((_, idx) => (
+                  <tr key={idx} className="animate-pulse">
+                    <td className="py-3 px-4">
+                      <div className="flex items-center gap-3">
+                        <div className="w-10 h-12 bg-nexora-beige rounded shrink-0" />
+                        <div className="h-3.5 w-32 bg-nexora-beige rounded" />
+                      </div>
+                    </td>
+                    <td className="py-3 px-4">
+                      <div className="h-3.5 w-20 bg-nexora-beige rounded" />
+                    </td>
+                    <td className="py-3 px-4">
+                      <div className="h-3.5 w-24 bg-nexora-beige rounded" />
+                    </td>
+                  </tr>
+                ))
+              )}
               {products.slice(0, 5).map((p) => (
                 <tr key={p.id} className="hover:bg-nexora-warmWhite/50">
                   <td className="py-3 px-4">
@@ -218,6 +304,8 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
                       <img
                         src={p.images[0] || 'https://images.unsplash.com/photo-1490481651871-ab68de25d43d?w=200'}
                         alt={p.name}
+                        loading="lazy"
+                        decoding="async"
                         className="w-10 h-12 object-cover rounded border border-nexora-border"
                       />
                       <div>
@@ -250,6 +338,95 @@ export const AdminOverview: React.FC<AdminOverviewProps> = ({
           </table>
         </div>
       </div>
+
+      {/* Clear Today's Counts Confirmation Modal */}
+      {showClearConfirm && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fade-in"
+          onClick={() => setShowClearConfirm(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="clear-counts-title"
+        >
+          <div
+            className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-nexora-border space-y-5 animate-slide-up relative"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Header */}
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-11 h-11 rounded-xl bg-rose-50 border border-rose-200/80 flex items-center justify-center shrink-0 text-rose-600 shadow-2xs">
+                  <RotateCcw className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3
+                    id="clear-counts-title"
+                    className="font-serif text-lg font-bold text-nexora-charcoal leading-tight"
+                  >
+                    Clear Today&apos;s Counts?
+                  </h3>
+                  <p className="text-[11px] text-nexora-muted mt-0.5">
+                    Start a fresh tracking window from right now
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowClearConfirm(false)}
+                className="p-1.5 rounded-full text-nexora-muted hover:text-black hover:bg-nexora-warmWhite transition-colors cursor-pointer"
+                aria-label="Close confirmation"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Description & Current Snapshot */}
+            <div className="space-y-3">
+              <p className="text-xs text-nexora-muted leading-relaxed">
+                This will reset all of today&apos;s displayed activity counters to <strong className="text-nexora-charcoal">0</strong> so you can measure new traffic from this moment onward.
+              </p>
+
+              <div className="grid grid-cols-2 gap-2 p-3 rounded-xl bg-nexora-warmWhite border border-nexora-border/70 text-[11px]">
+                <div className="flex items-center justify-between px-2 py-1 rounded-lg bg-white border border-nexora-border/50">
+                  <span className="text-nexora-muted">Visits</span>
+                  <span className="font-bold text-nexora-charcoal">{summary?.totalVisits ?? 0} &rarr; 0</span>
+                </div>
+                <div className="flex items-center justify-between px-2 py-1 rounded-lg bg-white border border-nexora-border/50">
+                  <span className="text-nexora-muted">Visitors</span>
+                  <span className="font-bold text-nexora-charcoal">{summary?.uniqueVisitors ?? 0} &rarr; 0</span>
+                </div>
+                <div className="flex items-center justify-between px-2 py-1 rounded-lg bg-white border border-nexora-border/50">
+                  <span className="text-nexora-muted">Views</span>
+                  <span className="font-bold text-nexora-charcoal">{summary?.totalProductViews ?? 0} &rarr; 0</span>
+                </div>
+                <div className="flex items-center justify-between px-2 py-1 rounded-lg bg-white border border-pink-200/80">
+                  <span className="text-pink-700">Link Clicks</span>
+                  <span className="font-bold text-pink-700">{summary?.totalAffiliateClicks ?? 0} &rarr; 0</span>
+                </div>
+              </div>
+            </div>
+
+            {/* Action Buttons */}
+            <div className="flex items-center justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => setShowClearConfirm(false)}
+                className="px-4 py-2 rounded-xl border border-nexora-border bg-white hover:bg-nexora-warmWhite text-xs font-semibold text-nexora-charcoal transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={confirmClearTodayCounts}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 active:scale-[0.98] text-white text-xs font-bold shadow-sm transition-all cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Yes, Clear Counts</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

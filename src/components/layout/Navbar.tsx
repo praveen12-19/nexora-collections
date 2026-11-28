@@ -5,6 +5,17 @@ import {
   X,
   ArrowRight
 } from 'lucide-react';
+import { productService } from '../../services/productService';
+
+function prefetchRouteCategory(path: string) {
+  if (path === '/men') {
+    productService.prefetchProducts({ gender: 'men' });
+  } else if (path === '/women') {
+    productService.prefetchProducts({ gender: 'women' });
+  } else if (path === '/collections') {
+    productService.prefetchProducts({});
+  }
+}
 
 interface NavbarProps {
   onMobileLogoTap: () => void;
@@ -89,6 +100,8 @@ export const Navbar: React.FC<NavbarProps> = ({
                 key={link.label}
                 to={link.path}
                 end={link.path === '/'}
+                onMouseEnter={() => prefetchRouteCategory(link.path)}
+                onFocus={() => prefetchRouteCategory(link.path)}
                 className={({ isActive }) =>
                   `text-xs lg:text-[13px] uppercase tracking-wider font-semibold transition-colors duration-200 py-1 border-b-2 ${
                     isActive

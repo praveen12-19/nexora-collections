@@ -10,7 +10,7 @@ interface ProductGridProps {
   emptyMessage?: string;
 }
 
-export const ProductGrid: React.FC<ProductGridProps> = ({
+export const ProductGrid: React.FC<ProductGridProps> = React.memo(({
   products,
   isLoading = false,
   emptyMessage = 'No products match your current filters.',
@@ -45,4 +45,6 @@ export const ProductGrid: React.FC<ProductGridProps> = ({
       ))}
     </div>
   );
-};
+});
+
+ProductGrid.displayName = 'ProductGrid';
